@@ -27,3 +27,6 @@ scratch/
 
 # Private / Local interview notes
 INTERVIEW_PREPARATION.md
+
+# Large binary task models
+*.task

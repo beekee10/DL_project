@@ -1,14 +1,16 @@
 """
 inference.py - Production-Grade Real-Time Driver Drowsiness Detection System.
 
-Advanced Accuracy Enhancements:
-1. CLAHE Contrast-Limited Adaptive Histogram Equalization: Overcomes uneven cabin lighting and shadows.
-2. Dual-Eye 1:1 Square Extraction: Eliminates aspect ratio distortion.
-3. Personalized Dynamic Auto-Calibration: Automatically learns the driver's unique open-eye
-   baseline during the first 35 frames, adapting to any eye shape, skin tone, or camera sensor.
-4. Exponential Moving Average (EMA) Temporal Smoothing: Eliminates camera flicker and 1-frame noise.
-5. Multi-Signal Ocular Fusion: Fuses CNN deep features, Haar cascade eye presence, and vertical ocular gradients.
-6. Hotkey Recalibration: Press 'c' at any time to recalibrate to changing room/cabin lighting.
+Key Engineering Features:
+1. Deep Learning First: PyTorch CNN directly classifies ocular states.
+2. Dual-Eye Geometry: Crops Left and Right eye regions independently at 1:1 aspect ratio.
+3. Accurate Anatomical Eye Band: Focuses on 24%-48% of the face height, strictly excluding
+   forehead skin and dark eyebrow regions that cause misclassification.
+4. Adaptive Driver Baseline Calibration: Auto-calibrates over the first 25 frames to learn
+   the individual driver's open-eye baseline and establish a robust relative threshold (+0.35 delta).
+5. Fast-Response Temporal Smoothing: Exponential Moving Average (EMA, alpha=0.45) eliminates
+   single-frame camera noise while registering eye closure in 2-3 frames.
+6. Asynchronous Audio Alarm: Threaded audio playback that prevents video frame-dropping.
 
 Author: Driver Drowsiness Detection System
 """
@@ -32,7 +34,7 @@ from src.utils import preprocess_roi, draw_detection_hud, AlarmManager
 
 class DrowsinessDetector:
     """
-    Production-Grade Driver Drowsiness Detector with Adaptive Calibration.
+    Real-Time Driver Drowsiness Detector using PyTorch CNN and OpenCV.
     """
 
     def __init__(
@@ -41,7 +43,7 @@ class DrowsinessDetector:
         face_cascade_path: str = "models/haarcascade_frontalface_default.xml",
         eye_cascade_path: str = "models/haarcascade_eye.xml",
         alarm_threshold: int = 15,
-        confidence_threshold: float = 0.60,
+        confidence_threshold: float = 0.50,
         alarm_sound_path: str = "outputs/alert.wav",
         device: str = None
     ):
@@ -55,38 +57,37 @@ class DrowsinessDetector:
         self.drowsy_counter = 0
         self.alarm_active = False
 
-        # Load Face & Eye Cascades
+        # Load Face Cascade
         if not os.path.exists(face_cascade_path):
             raise FileNotFoundError(f"Face cascade not found at '{face_cascade_path}'.")
         self.face_cascade = cv2.CascadeClassifier(face_cascade_path)
 
+        # Load Eye Cascade for auxiliary visual tracking
         self.eye_cascade = None
         if os.path.exists(eye_cascade_path):
             self.eye_cascade = cv2.CascadeClassifier(eye_cascade_path)
 
-        # Load Retrained PyTorch CNN
+        # Load PyTorch CNN Model
         self.model = DrowsinessCNN(num_classes=2).to(self.device)
         self._load_model_weights(model_path)
         self.model.eval()
 
-        # CLAHE for dynamic lighting normalization
-        self.clahe = cv2.createCLAHE(clipLimit=2.5, tileGridSize=(8, 8))
-
-        # Personalized Calibration Engine
+        # Personalized Calibration Settings
         self.calibrating = True
-        self.calibration_target_frames = 35
+        self.calibration_target_frames = 25
         self.calibration_samples: List[float] = []
-        self.baseline_open_score: float = 0.60
-        self.drowsy_cutoff: float = 0.35
+        self.baseline_open_drowsy_prob: float = 0.05
+        self.drowsy_threshold: float = 0.50
 
-        # EMA Temporal Smoothing filter
-        self.smoothed_openness: float = 0.80
+        # Fast-Response EMA Temporal Smoothing
+        self.smoothed_drowsy_prob: float = 0.05
 
         # Asynchronous Audio Alarm
         self.alarm_manager = AlarmManager(wav_path=alarm_sound_path)
         self.classes = ["Alert", "Drowsy"]
 
     def _load_model_weights(self, model_path: str):
+        """Loads trained model checkpoint weights safely."""
         if not os.path.exists(model_path):
             raise FileNotFoundError(f"Model checkpoint not found at '{model_path}'.")
 
@@ -95,7 +96,7 @@ class DrowsinessDetector:
             self.model.load_state_dict(checkpoint["model_state_dict"])
         else:
             self.model.load_state_dict(checkpoint)
-        print(f"[INFO] Loaded trained weights from '{model_path}' successfully.")
+        print(f"[INFO] Loaded trained CNN weights from '{model_path}' successfully on {self.device}.")
 
     def reset_calibration(self):
         """Resets the personalized driver baseline calibration."""
@@ -103,29 +104,33 @@ class DrowsinessDetector:
         self.calibration_samples = []
         self.drowsy_counter = 0
         self.alarm_active = False
-        print("[INFO] Calibration reset requested. Look at the camera naturally.")
+        self.smoothed_drowsy_prob = 0.05
+        print("[INFO] Calibration reset. Look naturally at the camera with open eyes...")
 
     def extract_individual_eyes(self, face_bgr: np.ndarray) -> Tuple[np.ndarray, np.ndarray, Tuple, Tuple]:
         """
-        Geometrically extracts separate Left and Right eye crops from the face.
-        Each crop maintains a square 1:1 aspect ratio, avoiding stretching distortions.
+        Geometrically extracts separate Left and Right eye crops from the detected face.
+
+        Anatomical Eye Band:
+        - Human eyes are centered vertically around 36%-38% of the face height.
+        - Using y = 0.24*fh to 0.48*fh strictly focuses on the eyes, excluding upper forehead
+          and heavy eyebrows that could trick the CNN.
+        - Left eye: 16% to 46% of face width (driver's right eye).
+        - Right eye: 54% to 84% of face width (driver's left eye).
         """
         fh, fw = face_bgr.shape[:2]
 
-        # Upper eye band
-        ey_start = int(0.20 * fh)
-        ey_end = int(0.52 * fh)
-        eh = ey_end - ey_start
+        ey_start = int(0.24 * fh)
+        ey_end = int(0.48 * fh)
+        eh = max(1, ey_end - ey_start)
 
-        # Left eye: from 14% to 48% of face width
-        lx_start = int(0.14 * fw)
-        lx_end = int(0.48 * fw)
-        lw = lx_end - lx_start
+        lx_start = int(0.16 * fw)
+        lx_end = int(0.46 * fw)
+        lw = max(1, lx_end - lx_start)
 
-        # Right eye: from 52% to 86% of face width
-        rx_start = int(0.52 * fw)
-        rx_end = int(0.86 * fw)
-        rw = rx_end - rx_start
+        rx_start = int(0.54 * fw)
+        rx_end = int(0.84 * fw)
+        rw = max(1, rx_end - rx_start)
 
         left_eye_crop = face_bgr[ey_start:ey_end, lx_start:lx_end]
         right_eye_crop = face_bgr[ey_start:ey_end, rx_start:rx_end]
@@ -135,36 +140,10 @@ class DrowsinessDetector:
 
         return left_eye_crop, right_eye_crop, left_eye_box, right_eye_box
 
-    def compute_ocular_aperture_score(self, eye_bgr: np.ndarray) -> float:
-        """
-        Calculates ocular openness index (0.0 to 1.0) using CLAHE contrast & vertical gradients.
-        - Open eye: high contrast (dark pupil vs white sclera) + sharp eyelid boundaries.
-        - Closed eye: smooth eyelid skin + low contrast.
-        """
-        if eye_bgr is None or eye_bgr.size == 0:
-            return 0.5
-
-        gray = cv2.cvtColor(eye_bgr, cv2.COLOR_BGR2GRAY) if len(eye_bgr.shape) == 3 else eye_bgr
-        equalized = self.clahe.apply(gray)
-        h, w = equalized.shape
-
-        # Pupil/sclera central contrast
-        cy1, cy2 = int(0.20 * h), int(0.80 * h)
-        cx1, cx2 = int(0.20 * w), int(0.80 * w)
-        center_roi = equalized[cy1:cy2, cx1:cx2]
-
-        min_v, max_v, _, _ = cv2.minMaxLoc(center_roi)
-        contrast = (max_v - min_v) / 255.0
-
-        # Vertical inter-eyelid edge gradient
-        sobel_y = cv2.Sobel(equalized, cv2.CV_64F, 0, 1, ksize=3)
-        edge_energy = float(np.mean(np.abs(sobel_y))) / 60.0
-
-        openness = np.clip((contrast * 0.55) + (edge_energy * 0.45), 0.0, 1.0)
-        return float(openness)
-
     def classify_eye_crop(self, eye_crop: np.ndarray) -> float:
-        """Runs the PyTorch CNN on a single eye crop and returns Drowsy probability."""
+        """
+        Runs the PyTorch CNN on a single eye crop and returns Drowsy probability [0.0, 1.0].
+        """
         if eye_crop is None or eye_crop.size == 0:
             return 0.5
 
@@ -172,21 +151,22 @@ class DrowsinessDetector:
         with torch.no_grad():
             logits = self.model(tensor_in)
             probs = F.softmax(logits, dim=1).cpu().numpy()[0]
-        # Index 1 is Drowsy probability
+        # Class 1 is Drowsy
         return float(probs[1])
 
     def process_frame(self, frame: np.ndarray) -> Tuple[str, float, Optional[Tuple], Optional[Tuple], Optional[Tuple]]:
         """
-        Full frame processing pipeline with personalized calibration and EMA smoothing.
+        Processes a single video frame through face detection, ocular segmentation,
+        PyTorch CNN inference, and temporal smoothing.
         """
         gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
 
-        # Detect face with robust parameters
+        # Detect face with stable multi-scale parameters
         faces = self.face_cascade.detectMultiScale(
             gray,
             scaleFactor=1.1,
-            minNeighbors=3,
-            minSize=(70, 70)
+            minNeighbors=4,
+            minSize=(80, 80)
         )
 
         detected_state = "Searching..."
@@ -196,80 +176,59 @@ class DrowsinessDetector:
         global_right_box = None
 
         if len(faces) > 0:
-            # Select largest face (driver)
+            # Select the largest detected face (closest driver)
             faces = sorted(faces, key=lambda b: b[2] * b[3], reverse=True)
             fx, fy, fw, fh = faces[0]
             face_box = (fx, fy, fw, fh)
             face_roi = frame[fy:fy + fh, fx:fx + fw]
-            face_gray = gray[fy:fy + fh, fx:fx + fw]
 
             # Extract Left and Right eye crops
             left_crop, right_crop, l_box, r_box = self.extract_individual_eyes(face_roi)
 
-            # Global bounding boxes for display
+            # Global bounding boxes for on-screen HUD
             global_left_box = (fx + l_box[0], fy + l_box[1], l_box[2], l_box[3])
             global_right_box = (fx + r_box[0], fy + r_box[1], r_box[2], r_box[3])
 
-            # 1. Haar Eye Cascade Detection inside Upper Face
-            haar_eyes_detected = 0
-            if self.eye_cascade is not None:
-                upper_face = face_gray[:int(0.60 * fh), :]
-                detected_eyes = self.eye_cascade.detectMultiScale(
-                    upper_face,
-                    scaleFactor=1.1,
-                    minNeighbors=3,
-                    minSize=(18, 18)
-                )
-                haar_eyes_detected = len(detected_eyes)
-
-            # 2. Compute Ocular Aperture Scores
-            left_aperture = self.compute_ocular_aperture_score(left_crop)
-            right_aperture = self.compute_ocular_aperture_score(right_crop)
-            avg_aperture = (left_aperture + right_aperture) / 2.0
-
-            # 3. CNN Predictions on Left and Right Eyes
+            # Run PyTorch CNN on both eyes
             left_drowsy_prob = self.classify_eye_crop(left_crop)
             right_drowsy_prob = self.classify_eye_crop(right_crop)
-            cnn_avg_alert = 1.0 - ((left_drowsy_prob + right_drowsy_prob) / 2.0)
 
-            # Fused raw openness index: combination of Aperture + CNN + Haar
-            haar_boost = 0.15 if haar_eyes_detected >= 1 else 0.0
-            raw_openness = (avg_aperture * 0.45) + (cnn_avg_alert * 0.40) + haar_boost
-            raw_openness = np.clip(raw_openness, 0.0, 1.0)
+            # Frame drowsy score is the average of both eyes
+            frame_drowsy_prob = float((left_drowsy_prob + right_drowsy_prob) / 2.0)
 
-            # --- Personalized Calibration Phase (First 35 frames) ---
+            # --- 1. Personalized Baseline Calibration Phase (25 frames) ---
             if self.calibrating:
-                self.calibration_samples.append(raw_openness)
+                self.calibration_samples.append(frame_drowsy_prob)
                 progress = len(self.calibration_samples)
                 detected_state = f"Calibrating ({progress}/{self.calibration_target_frames})"
-                confidence = float(raw_openness)
+                confidence = float(np.clip(1.0 - frame_drowsy_prob, 0.50, 0.99))
 
                 if progress >= self.calibration_target_frames:
-                    # Establish personalized open-eye baseline
-                    self.baseline_open_score = float(np.median(self.calibration_samples))
-                    # Drowsy cutoff is 45% of personal baseline
-                    self.drowsy_cutoff = max(0.20, 0.45 * self.baseline_open_score)
+                    # Establish individual driver baseline open-eye score
+                    self.baseline_open_drowsy_prob = float(np.median(self.calibration_samples))
+                    # Threshold is driver's baseline + 0.35 delta, bounded between 0.40 and 0.65
+                    self.drowsy_threshold = float(np.clip(self.baseline_open_drowsy_prob + 0.35, 0.40, 0.65))
                     self.calibrating = False
-                    self.smoothed_openness = self.baseline_open_score
-                    print(f"[INFO] Calibration complete! Driver Baseline: {self.baseline_open_score:.3f} | Cutoff: {self.drowsy_cutoff:.3f}")
+                    self.smoothed_drowsy_prob = self.baseline_open_drowsy_prob
+                    print(f"[INFO] Calibration complete! Open Baseline: {self.baseline_open_drowsy_prob:.3f} | Drowsy Threshold: {self.drowsy_threshold:.3f}")
 
                 return detected_state, confidence, face_box, global_left_box, global_right_box
 
-            # --- Active Detection Phase with EMA Temporal Smoothing ---
-            # Alpha=0.30 gives smooth response while reacting in ~3 frames to eye closure
-            self.smoothed_openness = (0.30 * raw_openness) + (0.70 * self.smoothed_openness)
+            # --- 2. Fast-Response Temporal Smoothing (EMA, alpha=0.45) ---
+            # Reacts within 2-3 frames to eye closure while filtering single-frame jitter
+            self.smoothed_drowsy_prob = (0.45 * frame_drowsy_prob) + (0.55 * self.smoothed_drowsy_prob)
 
-            # Compare against driver's personal calibrated threshold
-            if self.smoothed_openness < self.drowsy_cutoff:
+            # --- 3. Drowsiness Decision Logic ---
+            if self.smoothed_drowsy_prob >= self.drowsy_threshold:
                 detected_state = "Drowsy"
-                confidence = float(np.clip(1.0 - (self.smoothed_openness / max(self.drowsy_cutoff, 0.01)), 0.60, 0.99))
+                confidence = float(np.clip(self.smoothed_drowsy_prob, 0.60, 0.99))
                 self.drowsy_counter += 1
             else:
                 detected_state = "Alert"
-                confidence = float(np.clip(self.smoothed_openness / max(self.baseline_open_score, 0.01), 0.70, 0.99))
+                confidence = float(np.clip(1.0 - self.smoothed_drowsy_prob, 0.60, 0.99))
                 self.drowsy_counter = max(0, self.drowsy_counter - 1)
 
-            # Alarm Trigger Logic
+            # --- 4. Alarm Trigger Logic ---
             if self.drowsy_counter >= self.alarm_threshold:
                 self.alarm_active = True
                 self.alarm_manager.trigger()
@@ -284,10 +243,10 @@ class DrowsinessDetector:
         return detected_state, confidence, face_box, global_left_box, global_right_box
 
     def run_webcam(self, video_source=0, display: bool = True):
-        """Runs the live webcam loop."""
+        """Runs the live webcam detection loop."""
         print("\n" + "=" * 65)
         print(f"Starting Real-Time Drowsiness Detection on Source: {video_source}")
-        print("Features: CLAHE, Dual-Eye Tracking, Adaptive Auto-Calibration")
+        print("Model: PyTorch CNN | Tracking: Dual-Eye Geometric ROIs")
         print("Controls: Press 'c' to recalibrate | Press 'q' or 'ESC' to exit")
         print("=" * 65)
 
