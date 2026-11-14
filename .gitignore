@@ -24,3 +24,6 @@ Thumbs.db
 *.log
 scratch/
 .system_generated/
+
+# Private / Local interview notes
+INTERVIEW_PREPARATION.md

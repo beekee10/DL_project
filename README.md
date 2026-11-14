@@ -29,7 +29,6 @@ An end-to-end, real-time Computer Vision and Deep Learning system designed to pr
 10. [Benchmark & Latency Analysis](#-benchmark--latency-analysis)
 11. [Limitations](#-limitations)
 12. [Future Improvements](#-future-improvements)
-13. [Interview Preparation Guide](#-interview-preparation-guide)
 
 ---
 
@@ -177,7 +176,6 @@ DL/
 │
 ├── requirements.txt                # Python package dependencies
 ├── README.md                       # Comprehensive project documentation
-├── INTERVIEW_PREPARATION.md        # 40+ Technical interview questions and explanations
 └── main.py                         # Unified Command-Line Runner
 ```
 
@@ -306,16 +304,3 @@ Both engines execute well beyond standard 30 FPS or 60 FPS video feeds, requirin
 2. **Yawn & Head-Nodding Multi-Task Detection:** Add secondary classification heads for yawning and head-pose pitch (nodding off).
 3. **Hardware Acceleration:** Deploy ONNX runtime on embedded edge hardware such as Raspberry Pi 5 or NVIDIA Jetson Nano using TensorRT.
 4. **NIR Camera Support:** Integrate infrared illumination for nighttime driving robustness.
-
----
-
-## 📚 Interview Preparation Guide
-
-A dedicated, comprehensive interview preparation manual is provided in [`INTERVIEW_PREPARATION.md`](INTERVIEW_PREPARATION.md).
-
-It covers:
-- Complete end-to-end architecture explanations for interview panels.
-- Deep-dive into PyTorch internals (autograd, zero_grad, CrossEntropyLoss, Adam).
-- Computer Vision design justifications (Why grayscale? Why geometric ROI extraction?).
-- **40+ Technical Interview Questions & Answers** tailored for Fresher AI/ML Engineer candidates.
-- Core Python coding exercises based on this repository.
