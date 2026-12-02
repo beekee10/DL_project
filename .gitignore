@@ -25,8 +25,8 @@ Thumbs.db
 scratch/
 .system_generated/
 
+# Large datasets (excluded from GitHub; downloaded via script)
+dataset/
+
 # Private / Local interview notes
 INTERVIEW_PREPARATION.md
-
-# Large binary task models
-*.task

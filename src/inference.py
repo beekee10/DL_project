@@ -1,16 +1,15 @@
 """
-inference.py - Production-Grade Real-Time Driver Drowsiness Detection System.
+inference.py - Real-Time Webcam Driver Drowsiness Detection (OpenCV DNN + PyTorch Fallback).
 
-Key Engineering Features:
-1. Deep Learning First: PyTorch CNN directly classifies ocular states.
-2. Dual-Eye Geometry: Crops Left and Right eye regions independently at 1:1 aspect ratio.
-3. Accurate Anatomical Eye Band: Focuses on 24%-48% of the face height, strictly excluding
-   forehead skin and dark eyebrow regions that cause misclassification.
-4. Adaptive Driver Baseline Calibration: Auto-calibrates over the first 25 frames to learn
-   the individual driver's open-eye baseline and establish a robust relative threshold (+0.35 delta).
-5. Fast-Response Temporal Smoothing: Exponential Moving Average (EMA, alpha=0.45) eliminates
-   single-frame camera noise while registering eye closure in 2-3 frames.
-6. Asynchronous Audio Alarm: Threaded audio playback that prevents video frame-dropping.
+Pipeline:
+1. Capture webcam/video frame using OpenCV.
+2. Detect the driver's face using Haar Cascade (`haarcascade_frontalface_default.xml`).
+3. Crop the face region (with slight margin matching DDD face crops) and resize to 80x80 grayscale.
+4. Classify Alert vs. Drowsy via OpenCV DNN (`models/drowsiness_cnn.onnx`, zero PyTorch overhead)
+   with automatic fallback to PyTorch (`models/best_model.pth`) if ONNX is unavailable.
+5. Apply temporal debouncing: ignore single-frame noise/blinks and trigger the
+   asynchronous audio alarm only after `alarm_threshold` consecutive drowsy frames.
+6. Optionally record the annotated webcam stream via `--save-video`.
 
 Author: Driver Drowsiness Detection System
 """
@@ -18,9 +17,8 @@ Author: Driver Drowsiness Detection System
 import os
 import sys
 import time
-from typing import Optional, Tuple, List
+from typing import Optional, Tuple
 
-# Ensure project root is in sys.path
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import cv2
@@ -29,225 +27,167 @@ import torch
 import torch.nn.functional as F
 
 from src.model import DrowsinessCNN
-from src.utils import preprocess_roi, draw_detection_hud, AlarmManager
+from src.utils import AlarmManager, draw_detection_hud, preprocess_roi
 
 
 class DrowsinessDetector:
     """
-    Real-Time Driver Drowsiness Detector using PyTorch CNN and OpenCV.
+    Real-Time Driver Drowsiness Detector using full-face CNN classification
+    and temporal debouncing.
     """
 
     def __init__(
         self,
+        onnx_path: str = "models/drowsiness_cnn.onnx",
         model_path: str = "models/best_model.pth",
         face_cascade_path: str = "models/haarcascade_frontalface_default.xml",
-        eye_cascade_path: str = "models/haarcascade_eye.xml",
         alarm_threshold: int = 15,
-        confidence_threshold: float = 0.50,
+        confidence_threshold: float = 0.55,
         alarm_sound_path: str = "outputs/alert.wav",
-        device: str = None
+        prefer_onnx: bool = True,
+        device: str = None,
     ):
-        if device is None:
-            self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-        else:
-            self.device = torch.device(device)
-
+        self.device = torch.device(device if device else ("cuda" if torch.cuda.is_available() else "cpu"))
         self.alarm_threshold = alarm_threshold
         self.confidence_threshold = confidence_threshold
         self.drowsy_counter = 0
         self.alarm_active = False
 
-        # Load Face Cascade
         if not os.path.exists(face_cascade_path):
             raise FileNotFoundError(f"Face cascade not found at '{face_cascade_path}'.")
         self.face_cascade = cv2.CascadeClassifier(face_cascade_path)
 
-        # Load Eye Cascade for auxiliary visual tracking
-        self.eye_cascade = None
-        if os.path.exists(eye_cascade_path):
-            self.eye_cascade = cv2.CascadeClassifier(eye_cascade_path)
+        # Prefer OpenCV DNN (ONNX) for fast CPU deployment; fall back to PyTorch
+        self.net = None
+        self.model = None
+        self.backend_name = "PyTorch"
 
-        # Load PyTorch CNN Model
-        self.model = DrowsinessCNN(num_classes=2).to(self.device)
-        self._load_model_weights(model_path)
-        self.model.eval()
+        if prefer_onnx and os.path.exists(onnx_path):
+            try:
+                self.net = cv2.dnn.readNetFromONNX(onnx_path)
+                self.net.setPreferableBackend(cv2.dnn.DNN_BACKEND_OPENCV)
+                self.net.setPreferableTarget(cv2.dnn.DNN_TARGET_CPU)
+                self.backend_name = "ONNX-DNN"
+                print(f"[INFO] Loaded ONNX model for OpenCV DNN inference: '{onnx_path}'")
+            except Exception as e:
+                print(f"[WARNING] Failed to load ONNX ({e}). Falling back to PyTorch.")
+                self.net = None
 
-        # Personalized Calibration Settings
-        self.calibrating = True
-        self.calibration_target_frames = 25
-        self.calibration_samples: List[float] = []
-        self.baseline_open_drowsy_prob: float = 0.05
-        self.drowsy_threshold: float = 0.50
+        if self.net is None:
+            self.model = DrowsinessCNN(num_classes=2).to(self.device)
+            self._load_pytorch_weights(model_path)
+            self.model.eval()
+            self.backend_name = "PyTorch"
 
-        # Fast-Response EMA Temporal Smoothing
-        self.smoothed_drowsy_prob: float = 0.05
-
-        # Asynchronous Audio Alarm
         self.alarm_manager = AlarmManager(wav_path=alarm_sound_path)
-        self.classes = ["Alert", "Drowsy"]
 
-    def _load_model_weights(self, model_path: str):
-        """Loads trained model checkpoint weights safely."""
+    def _load_pytorch_weights(self, model_path: str):
         if not os.path.exists(model_path):
-            raise FileNotFoundError(f"Model checkpoint not found at '{model_path}'.")
-
+            raise FileNotFoundError(
+                f"Model checkpoint not found at '{model_path}'. Run training first: python main.py --mode train"
+            )
         checkpoint = torch.load(model_path, map_location=self.device)
         if isinstance(checkpoint, dict) and "model_state_dict" in checkpoint:
             self.model.load_state_dict(checkpoint["model_state_dict"])
         else:
             self.model.load_state_dict(checkpoint)
-        print(f"[INFO] Loaded trained CNN weights from '{model_path}' successfully on {self.device}.")
+        print(f"[INFO] Loaded PyTorch checkpoint from '{model_path}'.")
 
-    def reset_calibration(self):
-        """Resets the personalized driver baseline calibration."""
-        self.calibrating = True
-        self.calibration_samples = []
-        self.drowsy_counter = 0
-        self.alarm_active = False
-        self.smoothed_drowsy_prob = 0.05
-        print("[INFO] Calibration reset. Look naturally at the camera with open eyes...")
-
-    def extract_individual_eyes(self, face_bgr: np.ndarray) -> Tuple[np.ndarray, np.ndarray, Tuple, Tuple]:
+    def _predict_face_crop(self, face_bgr: np.ndarray) -> Tuple[float, float]:
         """
-        Geometrically extracts separate Left and Right eye crops from the detected face.
-
-        Anatomical Eye Band:
-        - Human eyes are centered vertically around 36%-38% of the face height.
-        - Using y = 0.24*fh to 0.48*fh strictly focuses on the eyes, excluding upper forehead
-          and heavy eyebrows that could trick the CNN.
-        - Left eye: 16% to 46% of face width (driver's right eye).
-        - Right eye: 54% to 84% of face width (driver's left eye).
+        Runs CNN inference on an extracted face crop and returns (alert_prob, drowsy_prob).
         """
-        fh, fw = face_bgr.shape[:2]
+        if self.net is not None:
+            gray = cv2.cvtColor(face_bgr, cv2.COLOR_BGR2GRAY) if len(face_bgr.shape) == 3 else face_bgr
+            resized = cv2.resize(gray, (80, 80), interpolation=cv2.INTER_AREA)
+            # Scale [0, 255] -> [-1.0, 1.0]: (pixel / 127.5) - 1.0
+            blob = cv2.dnn.blobFromImage(
+                resized,
+                scalefactor=1.0 / 127.5,
+                size=(80, 80),
+                mean=(127.5,),
+                swapRB=False,
+                crop=False,
+            )
+            self.net.setInput(blob)
+            logits = self.net.forward()[0]
+            exp_vals = np.exp(logits - np.max(logits))
+            probs = exp_vals / np.sum(exp_vals)
+            return float(probs[0]), float(probs[1])
 
-        ey_start = int(0.24 * fh)
-        ey_end = int(0.48 * fh)
-        eh = max(1, ey_end - ey_start)
-
-        lx_start = int(0.16 * fw)
-        lx_end = int(0.46 * fw)
-        lw = max(1, lx_end - lx_start)
-
-        rx_start = int(0.54 * fw)
-        rx_end = int(0.84 * fw)
-        rw = max(1, rx_end - rx_start)
-
-        left_eye_crop = face_bgr[ey_start:ey_end, lx_start:lx_end]
-        right_eye_crop = face_bgr[ey_start:ey_end, rx_start:rx_end]
-
-        left_eye_box = (lx_start, ey_start, lw, eh)
-        right_eye_box = (rx_start, ey_start, rw, eh)
-
-        return left_eye_crop, right_eye_crop, left_eye_box, right_eye_box
-
-    def classify_eye_crop(self, eye_crop: np.ndarray) -> float:
-        """
-        Runs the PyTorch CNN on a single eye crop and returns Drowsy probability [0.0, 1.0].
-        """
-        if eye_crop is None or eye_crop.size == 0:
-            return 0.5
-
-        tensor_in = preprocess_roi(eye_crop, target_size=(64, 64), device=self.device)
+        tensor_in = preprocess_roi(face_bgr, target_size=(80, 80), device=self.device)
         with torch.no_grad():
             logits = self.model(tensor_in)
             probs = F.softmax(logits, dim=1).cpu().numpy()[0]
-        # Class 1 is Drowsy
-        return float(probs[1])
+        return float(probs[0]), float(probs[1])
 
-    def process_frame(self, frame: np.ndarray) -> Tuple[str, float, Optional[Tuple], Optional[Tuple], Optional[Tuple]]:
+    def _crop_face_with_margin(self, frame: np.ndarray, box: Tuple[int, int, int, int], margin: float = 0.08) -> np.ndarray:
         """
-        Processes a single video frame through face detection, ocular segmentation,
-        PyTorch CNN inference, and temporal smoothing.
+        Extracts the Haar face bounding box with a small ~8% border margin
+        to match the framing of the Driver Drowsiness Dataset (DDD).
         """
+        h_img, w_img = frame.shape[:2]
+        fx, fy, fw, fh = box
+        pad_x = int(fw * margin)
+        pad_y = int(fh * margin)
+        x1 = max(0, fx - pad_x)
+        y1 = max(0, fy - pad_y)
+        x2 = min(w_img, fx + fw + pad_x)
+        y2 = min(h_img, fy + fh + pad_y)
+        return frame[y1:y2, x1:x2]
+
+    def process_frame(self, frame: np.ndarray) -> Tuple[str, float, Optional[Tuple[int, int, int, int]]]:
+        """Detects driver face, classifies state, and updates temporal debounce counter."""
         gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
-
-        # Detect face with stable multi-scale parameters
         faces = self.face_cascade.detectMultiScale(
-            gray,
-            scaleFactor=1.1,
-            minNeighbors=4,
-            minSize=(80, 80)
+            gray, scaleFactor=1.1, minNeighbors=5, minSize=(70, 70)
         )
 
-        detected_state = "Searching..."
-        confidence = 0.0
-        face_box = None
-        global_left_box = None
-        global_right_box = None
+        # Retry with slightly relaxed neighbors if lighting is dim
+        if len(faces) == 0:
+            faces = self.face_cascade.detectMultiScale(
+                gray, scaleFactor=1.1, minNeighbors=3, minSize=(70, 70)
+            )
 
-        if len(faces) > 0:
-            # Select the largest detected face (closest driver)
-            faces = sorted(faces, key=lambda b: b[2] * b[3], reverse=True)
-            fx, fy, fw, fh = faces[0]
-            face_box = (fx, fy, fw, fh)
-            face_roi = frame[fy:fy + fh, fx:fx + fw]
-
-            # Extract Left and Right eye crops
-            left_crop, right_crop, l_box, r_box = self.extract_individual_eyes(face_roi)
-
-            # Global bounding boxes for on-screen HUD
-            global_left_box = (fx + l_box[0], fy + l_box[1], l_box[2], l_box[3])
-            global_right_box = (fx + r_box[0], fy + r_box[1], r_box[2], r_box[3])
-
-            # Run PyTorch CNN on both eyes
-            left_drowsy_prob = self.classify_eye_crop(left_crop)
-            right_drowsy_prob = self.classify_eye_crop(right_crop)
-
-            # Frame drowsy score is the average of both eyes
-            frame_drowsy_prob = float((left_drowsy_prob + right_drowsy_prob) / 2.0)
-
-            # --- 1. Personalized Baseline Calibration Phase (25 frames) ---
-            if self.calibrating:
-                self.calibration_samples.append(frame_drowsy_prob)
-                progress = len(self.calibration_samples)
-                detected_state = f"Calibrating ({progress}/{self.calibration_target_frames})"
-                confidence = float(np.clip(1.0 - frame_drowsy_prob, 0.50, 0.99))
-
-                if progress >= self.calibration_target_frames:
-                    # Establish individual driver baseline open-eye score
-                    self.baseline_open_drowsy_prob = float(np.median(self.calibration_samples))
-                    # Threshold is driver's baseline + 0.35 delta, bounded between 0.40 and 0.65
-                    self.drowsy_threshold = float(np.clip(self.baseline_open_drowsy_prob + 0.35, 0.40, 0.65))
-                    self.calibrating = False
-                    self.smoothed_drowsy_prob = self.baseline_open_drowsy_prob
-                    print(f"[INFO] Calibration complete! Open Baseline: {self.baseline_open_drowsy_prob:.3f} | Drowsy Threshold: {self.drowsy_threshold:.3f}")
-
-                return detected_state, confidence, face_box, global_left_box, global_right_box
-
-            # --- 2. Fast-Response Temporal Smoothing (EMA, alpha=0.45) ---
-            # Reacts within 2-3 frames to eye closure while filtering single-frame jitter
-            self.smoothed_drowsy_prob = (0.45 * frame_drowsy_prob) + (0.55 * self.smoothed_drowsy_prob)
-
-            # --- 3. Drowsiness Decision Logic ---
-            if self.smoothed_drowsy_prob >= self.drowsy_threshold:
-                detected_state = "Drowsy"
-                confidence = float(np.clip(self.smoothed_drowsy_prob, 0.60, 0.99))
-                self.drowsy_counter += 1
-            else:
-                detected_state = "Alert"
-                confidence = float(np.clip(1.0 - self.smoothed_drowsy_prob, 0.60, 0.99))
-                self.drowsy_counter = max(0, self.drowsy_counter - 1)
-
-            # --- 4. Alarm Trigger Logic ---
-            if self.drowsy_counter >= self.alarm_threshold:
-                self.alarm_active = True
-                self.alarm_manager.trigger()
-            else:
-                self.alarm_active = False
-
-        else:
-            # No face detected
+        if len(faces) == 0:
             self.drowsy_counter = max(0, self.drowsy_counter - 1)
             self.alarm_active = False
+            return "Searching...", 0.0, None
 
-        return detected_state, confidence, face_box, global_left_box, global_right_box
+        # Pick largest face (primary driver)
+        faces = sorted(faces, key=lambda b: b[2] * b[3], reverse=True)
+        fx, fy, fw, fh = [int(v) for v in faces[0]]
+        face_box = (fx, fy, fw, fh)
 
-    def run_webcam(self, video_source=0, display: bool = True):
-        """Runs the live webcam detection loop."""
+        face_crop = self._crop_face_with_margin(frame, face_box, margin=0.08)
+        alert_prob, drowsy_prob = self._predict_face_crop(face_crop)
+
+        if drowsy_prob >= self.confidence_threshold:
+            state = "Drowsy"
+            confidence = drowsy_prob
+            self.drowsy_counter += 1
+        else:
+            state = "Alert"
+            confidence = alert_prob
+            self.drowsy_counter = max(0, self.drowsy_counter - 1)
+
+        if self.drowsy_counter >= self.alarm_threshold:
+            self.alarm_active = True
+            self.alarm_manager.trigger()
+        else:
+            self.alarm_active = False
+
+        return state, confidence, face_box
+
+    def run_webcam(self, video_source=0, display: bool = True, save_video: Optional[str] = None):
+        """Runs the live detection loop on a webcam or video file."""
+        # Convert numeric string e.g. "0" from CLI argparse to int index
+        if isinstance(video_source, str) and video_source.isdigit():
+            video_source = int(video_source)
+
         print("\n" + "=" * 65)
-        print(f"Starting Real-Time Drowsiness Detection on Source: {video_source}")
-        print("Model: PyTorch CNN | Tracking: Dual-Eye Geometric ROIs")
-        print("Controls: Press 'c' to recalibrate | Press 'q' or 'ESC' to exit")
+        print(f"Real-Time Drowsiness Detection | Source: {video_source} | Engine: {self.backend_name}")
+        print(f"Alarm Threshold: {self.alarm_threshold} consecutive frames | Press 'q' or 'ESC' to quit")
         print("=" * 65)
 
         cap = cv2.VideoCapture(video_source)
@@ -256,8 +196,21 @@ class DrowsinessDetector:
             self._run_simulation()
             return
 
+        writer = None
+        if save_video:
+            width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH)) or 640
+            height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT)) or 480
+            fps_out = cap.get(cv2.CAP_PROP_FPS) or 20.0
+            fourcc = cv2.VideoWriter_fourcc(*"XVID")
+            writer = cv2.VideoWriter(save_video, fourcc, fps_out, (width, height))
+            print(f"[INFO] Recording output video to '{save_video}'")
+
         fps_tracker = []
         prev_time = time.time()
+        total_frames = 0
+        drowsy_frames = 0
+        alarm_triggers = 0
+        was_alarm = False
 
         try:
             while True:
@@ -265,6 +218,7 @@ class DrowsinessDetector:
                 if not ret:
                     break
 
+                total_frames += 1
                 curr_time = time.time()
                 fps = 1.0 / max(curr_time - prev_time, 1e-4)
                 prev_time = curr_time
@@ -273,47 +227,51 @@ class DrowsinessDetector:
                     fps_tracker.pop(0)
                 avg_fps = sum(fps_tracker) / len(fps_tracker)
 
-                # Process Frame
-                state, conf, f_box, l_box, r_box = self.process_frame(frame)
+                state, conf, face_box = self.process_frame(frame)
+                if state == "Drowsy":
+                    drowsy_frames += 1
+                if self.alarm_active and not was_alarm:
+                    alarm_triggers += 1
+                was_alarm = self.alarm_active
 
-                # Render HUD with Left and Right eye markers
-                annotated_frame = draw_detection_hud(
+                annotated = draw_detection_hud(
                     frame=frame,
-                    face_box=f_box,
-                    left_eye_box=l_box,
-                    right_eye_box=r_box,
+                    face_box=face_box,
                     state=state,
                     confidence=conf,
                     drowsy_counter=self.drowsy_counter,
                     alarm_threshold=self.alarm_threshold,
                     alarm_active=self.alarm_active,
-                    fps=avg_fps
+                    fps=avg_fps,
+                    backend_name=self.backend_name,
                 )
 
-                if display:
-                    cv2.imshow("Driver Drowsiness Detection System - Press Q to Quit", annotated_frame)
-                    key = cv2.waitKey(1) & 0xFF
-                    if key == ord('c') or key == ord('C'):
-                        self.reset_calibration()
-                    elif key == ord('q') or key == 27:
-                        break
+                if writer is not None:
+                    writer.write(annotated)
 
+                if display:
+                    cv2.imshow("Driver Drowsiness Detection System - Press Q to Quit", annotated)
+                    key = cv2.waitKey(1) & 0xFF
+                    if key == ord("q") or key == 27:
+                        break
         finally:
             cap.release()
+            if writer is not None:
+                writer.release()
             cv2.destroyAllWindows()
-            print("[INFO] Webcam released and windows closed.")
+            print("\n" + "-" * 50)
+            print(f"Session Summary: {total_frames} frames | {drowsy_frames} drowsy frames | {alarm_triggers} alarm triggers")
+            print("-" * 50)
 
     def _run_simulation(self):
-        """Simulated test loop for automated verification."""
+        """Runs a 10-frame headless verification test (no webcam required)."""
         print("[INFO] Running 10-frame simulation test to verify full pipeline...")
         dummy_frame = np.full((480, 640, 3), 150, dtype=np.uint8)
-        cv2.rectangle(dummy_frame, (200, 100), (440, 380), (120, 120, 120), -1)
-
         for i in range(10):
             t0 = time.time()
-            state, conf, f_box, l_box, r_box = self.process_frame(dummy_frame)
+            state, conf, _ = self.process_frame(dummy_frame)
             latency_ms = (time.time() - t0) * 1000.0
-            print(f"Sim Frame {i+1:02d}: State={state:16s} | Conf={conf:.3f} | Latency={latency_ms:.2f}ms")
+            print(f"Sim Frame {i + 1:02d}: State={state:12s} | Conf={conf:.3f} | Latency={latency_ms:.2f}ms")
         print("[INFO] Simulation test passed.")
 
 

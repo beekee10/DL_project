@@ -1,139 +1,102 @@
 # 🚗 Real-Time Driver Drowsiness Detection System
 
-[![Python](https://img.shields.io/badge/Python-3.10%20%7C%203.11%20%7C%203.12%20%7C%203.14-blue.svg)](https://www.python.org/)
+[![Python](https://img.shields.io/badge/Python-3.10%2B-blue.svg)](https://www.python.org/)
 [![PyTorch](https://img.shields.io/badge/PyTorch-2.x-EE4C2C.svg)](https://pytorch.org/)
-[![OpenCV](https://img.shields.io/badge/OpenCV-4.x-5C3EE8.svg)](https://opencv.org/)
-[![Scikit-Learn](https://img.shields.io/badge/Scikit--Learn-1.x-F7931E.svg)](https://scikit-learn.org/)
+[![OpenCV](https://img.shields.io/badge/OpenCV-DNN%20%2B%20Haar-5C3EE8.svg)](https://opencv.org/)
+[![ONNX](https://img.shields.io/badge/ONNX-Deployment-005CED.svg)](https://onnx.ai/)
 [![License](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 
-An end-to-end, real-time Computer Vision and Deep Learning system designed to prevent traffic accidents caused by driver fatigue and microsleep. Built with **Python**, **PyTorch**, and **OpenCV**, this system detects a driver's face, isolates the eye region of interest (ROI), classifies ocular alertness using a custom Convolutional Neural Network (CNN), tracks consecutive drowsy states, and sounds an audio alarm when prolonged drowsiness is detected.
+A real-time Driver Drowsiness Detection System built with **Python**, **PyTorch**, **ONNX**, and **OpenCV**. A compact CNN classifies the driver's face as `Alert` or `Drowsy` on every frame, while a temporal debounce counter filters out natural blinks and triggers a non-blocking audible alarm only when drowsiness persists.
+
+The model is trained in PyTorch on the **Driver Drowsiness Dataset (DDD)**, exported to a self-contained **3.22 MB ONNX** file, and served at inference time via **OpenCV's C++ DNN engine** (with automatic PyTorch fallback).
 
 ---
 
 ## 📋 Table of Contents
 1. [Project Overview](#-project-overview)
-2. [Problem Statement & Impact](#-problem-statement--impact)
-3. [System Architecture](#-system-architecture)
-4. [Technology Stack](#-technology-stack)
-5. [Dataset Information & License](#-dataset-information--license)
-6. [Folder Structure](#-folder-structure)
-7. [Installation & Setup](#-installation--setup)
-8. [Usage Guide](#-usage-guide)
-   - [Data Preparation](#1-dataset-preparation)
-   - [Model Training](#2-model-training)
-   - [Model Evaluation](#3-model-evaluation)
-   - [Webcam Live Detection](#4-real-time-webcam-detection)
-   - [Simulation Mode](#5-simulation-mode-test)
-   - [Advanced Features (ONNX, OpenCV DNN, Grad-CAM)](#6-advanced-features)
-9. [Experimental Results & Evaluation](#-experimental-results--evaluation)
-10. [Benchmark & Latency Analysis](#-benchmark--latency-analysis)
-11. [Limitations](#-limitations)
-12. [Future Improvements](#-future-improvements)
+2. [System Architecture](#-system-architecture)
+3. [Technology Stack](#-technology-stack)
+4. [Dataset Information & Splitting Strategy](#-dataset-information--splitting-strategy)
+5. [Folder Structure](#-folder-structure)
+6. [Installation & Quick Start](#-installation--quick-start)
+7. [Full Training & Evaluation Pipeline](#-full-training--evaluation-pipeline)
+8. [Experimental Results & Benchmarks](#-experimental-results--benchmarks)
+9. [Limitations & Future Improvements](#-limitations--future-improvements)
 
 ---
 
 ## 🌟 Project Overview
 
-Driver fatigue and microsleep contribute to approximately 20% of all severe vehicular accidents worldwide. A driver experiencing microsleep may close their eyes for 1 to 3 seconds—during which a vehicle traveling at 100 km/h covers up to 83 meters completely unguided.
+Driver fatigue and microsleep contribute significantly to severe road accidents. This project implements a beginner-friendly, end-to-end computer vision pipeline designed to run in real time on standard CPU hardware:
 
-This system addresses this critical safety challenge by deploying an automated, real-time computer vision pipeline that runs at **300+ FPS on standard CPU hardware**. It continually analyzes facial and eye dynamics, distinguishes harmless natural blinks (100–300 ms) from genuine drowsiness (>500 ms), and sounds a non-blocking audio alarm to alert the driver before an incident occurs.
-
----
-
-## 🎯 Problem Statement & Impact
-
-- **Challenge:** Driver fatigue degrades alertness, cognitive response, and motor control.
-- **Goal:** Develop an embedded-friendly, high-accuracy binary classifier (`Alert` vs. `Drowsy`) operating on webcam streams with zero external cloud dependencies.
-- **Core Engineering Constraint:** High recall for the `Drowsy` class is non-negotiable. A False Positive (sounding an alarm when the driver is alert) is a mild inconvenience; a False Negative (failing to alarm when the driver is asleep) is potentially fatal.
+- **Full-Face Classification (`80×80` Grayscale):** Aligns 1:1 with the Haar face bounding box and captures both ocular fatigue and yawning cues.
+- **Temporal Debouncing:** Tracks consecutive drowsy frames (`alarm_threshold=15`) so natural blinks do not cause false alarms.
+- **Non-Blocking Audio Alarm:** Dispatches `outputs/alert.wav` (or system beep fallback) in a background daemon thread so video FPS stays smooth.
+- **Zero-PyTorch Inference Ready:** Runs directly from `models/drowsiness_cnn.onnx` using OpenCV DNN (`0.80 ms` mean CNN latency).
 
 ---
 
 ## 🏗️ System Architecture
 
-The end-to-end system operates across five core stages:
+```
+Driver Drowsiness Dataset (DDD - 41,793 face images)
+        │  python main.py --mode download-data
+        ▼
+dataset/raw/{alert,drowsy}
+        │  python main.py --mode prep-data
+        │  (80×80 grayscale, contiguous 70/15/15 chronological split per clip)
+        ▼
+dataset/processed/{train,val,test}/{alert,drowsy}
+        │  python main.py --mode train
+        │  (DrowsinessCNN: 1→16→32→64, Adam, RandomAffine + ColorJitter)
+        ▼
+models/best_model.pth ──export──► models/drowsiness_cnn.onnx (3.22 MB)
+        │                                   │
+        ├── evaluate.py (metrics & CM)      │
+        ├── advanced.py (Grad-CAM & speed)  │
+        └───────────────────────────────────▼
+                        Webcam Stream (OpenCV VideoCapture)
+                                    │
+                                    ▼
+                        Haar Cascade Face Detection
+                                    │
+                                    ▼
+                    80×80 Grayscale Face Crop → ONNX DNN
+                                    │
+                                    ▼
+                    Temporal Debounce Counter (15 frames)
+                         ├── < 15: Alert / Warning HUD
+                         └── ≥ 15: !!! DROWSY !!! + Audio Alarm
+```
 
-```
-[ Webcam / Video Stream (30 FPS) ]
-               │
-               ▼
-   ┌───────────────────────┐
-   │ OpenCV Frame Capture  │
-   └───────────┬───────────┘
-               │
-               ▼
-   ┌─────────────────────────────────────────────────────────┐
-   │ Face Detection (OpenCV Haar Cascade)                    │
-   │ Detects driver's face bounding box (x, y, w, h)         │
-   └───────────────────────────┬─────────────────────────────┘
-                               │
-                               ▼
-   ┌─────────────────────────────────────────────────────────┐
-   │ Eye Band ROI Extraction                                 │
-   │ Upper-middle face crop: y + 0.20*h to y + 0.55*h        │
-   │ Avoids closed-eye detection failure of Haar Eye filters │
-   └───────────────────────────┬─────────────────────────────┘
-                               │
-                               ▼
-   ┌─────────────────────────────────────────────────────────┐
-   │ Input Preprocessing Pipeline                            │
-   │ BGR -> Grayscale -> Resize (64x64) -> Normalize [-1, 1] │
-   └───────────────────────────┬─────────────────────────────┘
-                               │
-                               ▼
-   ┌─────────────────────────────────────────────────────────┐
-   │ Custom Drowsiness CNN (PyTorch / ONNX)                  │
-   │ 3 Conv-BN-ReLU-MaxPool Blocks + Dropout(0.5) + Linear   │
-   │ Output: Logits -> Softmax Probabilities                 │
-   └───────────────────────────┬─────────────────────────────┘
-                               │
-                               ▼
-   ┌─────────────────────────────────────────────────────────┐
-   │ Temporal State & Consecutive Frame Counter             │
-   │ If Drowsy: Counter += 1 | If Alert: Counter -= 1        │
-   └───────────────────────────┬─────────────────────────────┘
-                               │
-                 ┌─────────────┴─────────────┐
-                 │                           │
-          Counter >= 15               Counter < 15
-                 │                           │
-                 ▼                           ▼
-   ┌───────────────────────────┐   ┌───────────────────────────┐
-   │ Asynchronous Audio Alarm  │   │ Normal HUD Overlay        │
-   │ (Threaded winsound / WAV) │   │ Green Status + Safe FPS   │
-   │ + Flashing Red Banner HUD │   └───────────────────────────┘
-   └───────────────────────────┘
-```
+### CNN Architecture (`DrowsinessCNN` — 843,106 Parameters)
+
+| Stage | Layers | Output Shape |
+| :--- | :--- | :--- |
+| **Input** | Grayscale normalized face crop (`[-1, 1]`) | `(B, 1, 80, 80)` |
+| **Block 1** | `Conv2d(1→16, 3×3, pad=1)` → `BatchNorm2d(16)` → `ReLU` → `MaxPool2d(2×2)` | `(B, 16, 40, 40)` |
+| **Block 2** | `Conv2d(16→32, 3×3, pad=1)` → `BatchNorm2d(32)` → `ReLU` → `MaxPool2d(2×2)` | `(B, 32, 20, 20)` |
+| **Block 3** | `Conv2d(32→64, 3×3, pad=1)` → `BatchNorm2d(64)` → `ReLU` → `MaxPool2d(2×2)` | `(B, 64, 10, 10)` |
+| **Head** | `Flatten(6400)` → `Linear(6400→128)` → `ReLU` → `Dropout(0.5)` → `Linear(128→2)` | `(B, 2)` |
 
 ---
 
 ## 💻 Technology Stack
 
-| Layer | Technology | Justification |
-| :--- | :--- | :--- |
-| **Language** | Python 3.10+ | Clean syntax, industry standard for ML/DL pipelines. |
-| **Deep Learning** | PyTorch (`torch`, `torchvision`) | Dynamic computational graphs, modular `nn.Module`, readable training loop. |
-| **Computer Vision** | OpenCV (`opencv-python`) | High-speed video I/O, Haar cascade detection, frame rendering. |
-| **Numerical Processing** | NumPy | Array manipulations, tensor conversions, fast numerical slicing. |
-| **Visualization** | Matplotlib | High-resolution training curves, confusion matrix heatmaps. |
-| **Evaluation Metrics** | Scikit-Learn | Precision, Recall, F1-score, Confusion Matrix. |
-| **Deployment & Edge** | ONNX & OpenCV DNN | Cross-platform model serialization, zero-PyTorch C++ edge runtime. |
+- **Python 3.10+**
+- **PyTorch & Torchvision** (CNN training, `RandomAffine` / `ColorJitter` augmentations, checkpointing)
+- **OpenCV (`opencv-python`)** (webcam capture, Haar Cascade face detection, DNN ONNX inference, HUD rendering)
+- **ONNX** (portable 3.22 MB model serialization)
+- **NumPy, Matplotlib, Scikit-Learn, PyArrow, tqdm**
 
 ---
 
-## 📊 Dataset Information & License
+## 📊 Dataset Information & Splitting Strategy
 
-The project utilizes ocular state datasets derived from the **MRL Eye Dataset** (Media Research Lab) and curated open-source driver blink benchmarks:
-- **Reference Dataset:** MRL Eye Dataset (Media Research Lab, VSB - Technical University of Ostrava).
-- **License:** Creative Commons Attribution 4.0 International ([CC BY 4.0](https://creativecommons.org/licenses/by/4.0/)).
-- **Input Modality:** Grayscale infrared and optical eye crops captured under varied illumination, subject genders, head poses, and optical reflections.
-- **Classes Supported:**
-  1. `Alert` (Class Index 0): Open eye state with visible iris, pupil, and distinct sclera boundary.
-  2. `Drowsy` (Class Index 1): Closed or semi-closed eyelid slit indicating fatigue or microsleep.
-- **Dataset Partitioning:**
-  - **Training Set (70%):** 1,260 images (630 Alert, 630 Drowsy)
-  - **Validation Set (15%):** 270 images (135 Alert, 135 Drowsy)
-  - **Testing Set (15%):** 270 images (135 Alert, 135 Drowsy)
-- **Built-in Fallback:** If raw dataset images are absent, `src/dataset.py` includes a deterministic synthetic generator producing realistic geometric eye crops to allow instant local testing.
+- **Dataset:** Driver Drowsiness Dataset (DDD), containing **41,793 real driver face images** (`19,445` Alert / Non-Drowsy, `22,348` Drowsy) across 28 subject/clip prefixes (`227×227` RGB face crops).
+- **Source:** Public Hugging Face Parquet mirror (`akahana/Driver-Drowsiness-Dataset`) of the Kaggle DDD benchmark (Paper DOI: `10.1007/978-981-33-6893-4_6`), or import a manually downloaded Kaggle DDD folder (`--source`).
+- **Leakage-Safe Splitting:** Because DDD consists of sequential video frames per subject clip, [src/dataset.py](src/dataset.py) sorts each clip chronologically and assigns **contiguous 70% / 15% / 15% temporal blocks** (`sample_step=2`, `20,897` images total) to `train` (`14,601`), `val` (`3,113`), and `test` (`3,183`).
+- *(Note: `dataset/` is excluded from Git via `.gitignore` to keep the repository lightweight; run `--mode download-data` to fetch it locally.)*
 
 ---
 
@@ -141,166 +104,107 @@ The project utilizes ocular state datasets derived from the **MRL Eye Dataset** 
 
 ```
 DL/
-│
-├── dataset/
-│   ├── raw/                        # Original source images (alert / drowsy)
-│   └── processed/                  # Stratified preprocessed splits
-│       ├── train/ {alert, drowsy}  # 70% Training data
-│       ├── val/   {alert, drowsy}  # 15% Validation data
-│       └── test/  {alert, drowsy}  # 15% Unseen Test data
-│
 ├── models/
-│   ├── best_model.pth              # Best PyTorch model checkpoint
-│   ├── drowsiness_cnn.onnx         # Exported ONNX graph for edge inference
-│   ├── haarcascade_frontalface_default.xml # Face detector XML
-│   └── haarcascade_eye.xml         # Eye detector XML
-│
+│   ├── best_model.pth                     # Trained PyTorch checkpoint (Epoch 10)
+│   ├── drowsiness_cnn.onnx                # Exported ONNX model (3.22 MB)
+│   ├── haarcascade_frontalface_default.xml
+│   └── haarcascade_eye.xml
 ├── outputs/
-│   ├── alert.wav                   # High-pitch audio alarm sound file
-│   ├── training_curves.png         # Loss and Accuracy history plots
-│   ├── confusion_matrix.png        # Color-mapped test confusion matrix
-│   ├── evaluation_report.txt       # Precision, Recall, F1 metrics text report
-│   └── gradcam_sample.png          # Grad-CAM spatial activation heatmaps
-│
-├── notebooks/                      # Exploratory data analysis notebooks
-│
+│   ├── alert.wav                          # Audible warning sound
+│   ├── training_curves.png                # Loss & Accuracy curves
+│   ├── training_log.csv                   # Per-epoch metrics
+│   ├── confusion_matrix.png               # Test set confusion matrix
+│   ├── misclassified.png                  # Grid of test errors
+│   ├── evaluation_report.txt              # Precision, Recall, F1 summary
+│   └── gradcam_sample.png                 # Grad-CAM interpretability maps
+├── notebooks/
+│   └── driver_drowsiness_exploration.ipynb
 ├── src/
-│   ├── __init__.py                 # Package marker
-│   ├── dataset.py                  # PyTorch Dataset, DataLoaders, and preprocessing
-│   ├── model.py                    # Custom DrowsinessCNN PyTorch architecture
-│   ├── train.py                    # Full training loop, early checkpointing, curves
-│   ├── evaluate.py                 # Classification report & confusion matrix generator
-│   ├── inference.py                # Real-time webcam pipeline & frame processing
-│   ├── utils.py                    # Preprocessing helper, HUD drawing, AlarmManager
-│   └── advanced.py                 # ONNX export, OpenCV DNN, Grad-CAM, Benchmarks
-│
-├── requirements.txt                # Python package dependencies
-├── README.md                       # Comprehensive project documentation
-└── main.py                         # Unified Command-Line Runner
+│   ├── download_dataset.py                # Download/import DDD dataset
+│   ├── dataset.py                         # Preprocessing, splitting & DataLoaders
+│   ├── model.py                           # DrowsinessCNN architecture
+│   ├── train.py                           # PyTorch training & checkpointing
+│   ├── evaluate.py                        # Metrics, CM & misclassified grid
+│   ├── inference.py                       # Real-time OpenCV DNN / PyTorch webcam loop
+│   ├── utils.py                           # ROI preprocessing, HUD & AlarmManager
+│   └── advanced.py                        # ONNX export, Grad-CAM & benchmarks
+├── main.py                                # Unified CLI runner
+├── requirements.txt
+├── LICENSE
+└── README.md
 ```
 
 ---
 
-## ⚙️ Installation & Setup
+## ⚙️ Installation & Quick Start
 
-### 1. Clone or Navigate to Project Directory
-```powershell
-cd c:\Users\absin\Desktop\DL
-```
-
-### 2. Create and Activate a Virtual Environment (Recommended)
-```powershell
-python -m venv venv
-.\venv\Scripts\activate
-```
-
-### 3. Install Dependencies
+### 1. Install Dependencies
 ```powershell
 pip install -r requirements.txt
 ```
+*(For inference only using the included ONNX model, `opencv-python` and `numpy` are sufficient; PyTorch is used as fallback and for training/Grad-CAM.)*
 
----
-
-## 🚀 Usage Guide
-
-The unified runner `main.py` provides access to all project phases via the `--mode` flag:
-
-### 1. Dataset Preparation
-Preprocesses raw images, balances classes, and generates stratified train/val/test splits:
-```powershell
-python main.py --mode prep-data
-```
-
-### 2. Model Training
-Trains the custom CNN for 12 epochs, monitoring validation loss and saving `models/best_model.pth`:
-```powershell
-python main.py --mode train --epochs 12 --batch-size 32 --lr 0.001
-```
-
-### 3. Model Evaluation
-Evaluates the trained model on the unseen test set and outputs the classification report and confusion matrix:
-```powershell
-python main.py --mode evaluate
-```
-
-### 4. Real-Time Webcam Detection
-Launches the live webcam detection HUD with real-time face tracking, eye ROI analysis, FPS display, and audio alarm:
+### 2. Run Real-Time Webcam Detection (Pre-Trained Model Included)
 ```powershell
 python main.py --mode webcam --alarm-threshold 15
 ```
-*Note:*
-- **Adaptive Auto-Calibration:** During the first 35 frames (~1.5 seconds), the system auto-calibrates to your personal open-eye baseline and room lighting. Please look at the screen naturally with eyes open.
-- **Hotkeys:**
-  - Press `'c'` at any time to recalibrate the baseline (e.g. if room lighting changes).
-  - Press `'q'` or `ESC` on the OpenCV window to exit.
+Optional flags:
+- `--video-source 0` (webcam index or path to a video file)
+- `--save-video outputs/demo.avi` (record annotated output video)
+- Press **`q`** or **`ESC`** to quit and view the session summary.
 
-### 5. Simulation Mode Test
-Tests the full inference pipeline across 10 frames without requiring a connected webcam (ideal for remote servers or CI/CD):
+### 3. Headless Simulation Test (No Webcam Needed)
 ```powershell
 python main.py --mode simulation
 ```
 
-### 6. Advanced Features
-Exports the model to ONNX, computes Grad-CAM visual heatmaps, and runs latency benchmarks:
+---
+
+## 🚀 Full Training & Evaluation Pipeline
+
 ```powershell
+# 1. Download & extract DDD (41,793 real face images)
+python main.py --mode download-data
+# Or import a manually downloaded Kaggle DDD folder:
+# python main.py --mode download-data --source path/to/DDD
+
+# 2. Preprocess into 80x80 grayscale train/val/test blocks
+python main.py --mode prep-data
+
+# 3. Train DrowsinessCNN
+python main.py --mode train --epochs 12 --batch-size 128 --lr 0.001
+
+# 4. Evaluate on unseen test split
+python main.py --mode evaluate
+
+# 5. Export ONNX, generate Grad-CAM heatmaps, & run speed benchmarks
 python main.py --mode advanced
 ```
 
 ---
 
-## 📈 Experimental Results & Evaluation
+## 📈 Experimental Results & Benchmarks
 
-The trained `DrowsinessCNN` was evaluated on the **270 held-out test images** (135 Alert, 135 Drowsy) never seen during training or validation:
+### Held-Out Test Set Evaluation (`3,183` images: `1,481` Alert, `1,702` Drowsy)
 
-### Classification Performance Metrics
-| Metric | Value | Meaning |
+| Metric | Value | Notes |
 | :--- | :---: | :--- |
-| **Overall Accuracy** | **99.26%** | Percentage of total correct predictions. |
-| **Alert Precision** | **98.54%** | When predicting Alert, model is correct 98.54% of the time. |
-| **Alert Recall** | **100.00%** | Zero false alarms when driver is truly alert. |
-| **Drowsy Precision** | **100.00%** | When predicting Drowsy, model is 100% correct. |
-| **Drowsy Recall** | **98.52%** | **Safety-critical metric:** 133 out of 135 drowsy states caught. |
-| **Macro F1-Score** | **0.9926** | Harmonic mean of precision and recall. |
+| **Overall Accuracy** | **97.58%** | `3,106 / 3,183` correct predictions |
+| **Alert Precision / Recall** | **97.76% / 97.03%** | `1,437` True Negatives, `44` False Positives |
+| **Drowsy Precision / Recall** | **97.43% / 98.06%** | `1,669` True Positives, `33` False Negatives (safety-critical) |
+| **Macro F1-Score** | **0.9757** | Balanced performance across both classes |
 
-### Confusion Matrix Breakdown
-| True Class \ Predicted Class | Predicted Alert | Predicted Drowsy |
-| :--- | :---: | :---: |
-| **True Alert (135 images)** | **135 (TN)** | **0 (FP)** |
-| **True Drowsy (135 images)** | **2 (FN)** | **133 (TP)** |
+### CPU Inference Latency Benchmark (`200` runs, batch size 1, `1×80×80` input)
 
-> [!IMPORTANT]
-> **Why Recall for the Drowsy class matters most:**
-> - A **False Positive (FP = 0):** System flags an alert driver as drowsy $\rightarrow$ Sounds a harmless beep.
-> - A **False Negative (FN = 2):** System misses a sleeping driver $\rightarrow$ **Catastrophic crash risk!**
-> In automotive safety systems, we prioritize minimizing False Negatives (maximizing Recall).
-
----
-
-## ⚡ Benchmark & Latency Analysis
-
-Tested on standard CPU (Intel/AMD x86_64, single-thread batch size 1):
-
-| Runtime Engine | Mean Latency | P50 (Median) | P95 Latency | Throughput |
+| Runtime Engine | Mean Latency | P50 Latency | P95 Latency | Throughput |
 | :--- | :---: | :---: | :---: | :---: |
-| **PyTorch CPU** | 2.66 ms | 2.56 ms | 3.55 ms | **375.7 FPS** |
-| **OpenCV DNN (ONNX)** | **1.54 ms** | **1.43 ms** | **2.08 ms** | **650.6 FPS** |
-
-Both engines execute well beyond standard 30 FPS or 60 FPS video feeds, requiring only **~5% of available CPU resources**.
+| **PyTorch CPU** | 4.23 ms | 3.08 ms | 8.98 ms | **236.3 FPS** |
+| **OpenCV DNN (ONNX)** | **0.80 ms** | **0.71 ms** | **1.19 ms** | **1,256.1 FPS** |
 
 ---
 
-## ⚠️ Limitations
+## ⚠️ Limitations & Future Improvements
 
-1. **Extreme Lighting & Glare:** Optical webcams in direct sunlight or total darkness can suffer from sensor noise. (Solution: Infrared NIR camera illumination).
-2. **Heavy Sunglasses / Reflections:** Polarized or tinted sunglasses occlude the driver's eyes.
-3. **Head Pose & Occlusion:** Extreme side-looking poses (>45° yaw) cause the frontal Haar cascade face detector to lose track of the face.
-4. **Natural Blink vs. Microsleep Delay:** To eliminate false alarms, the system requires 15 consecutive frames (~0.5s) of drowsiness before sounding the alarm.
-
----
-
-## 🚀 Future Improvements
-
-1. **Facial Landmark Mesh Integration:** Incorporate MediaPipe Face Mesh (468 3D landmarks) to calculate mathematical Eye Aspect Ratio (EAR) and Mouth Aspect Ratio (MAR) alongside CNN probabilities.
-2. **Yawn & Head-Nodding Multi-Task Detection:** Add secondary classification heads for yawning and head-pose pitch (nodding off).
-3. **Hardware Acceleration:** Deploy ONNX runtime on embedded edge hardware such as Raspberry Pi 5 or NVIDIA Jetson Nano using TensorRT.
-4. **NIR Camera Support:** Integrate infrared illumination for nighttime driving robustness.
+- **Extreme Angles & Sunglasses:** Frontal Haar Cascade loses tracking under severe head yaw (`>45°`), and dark sunglasses obscure eye closure.
+- **Nighttime Lighting:** Optical webcams lose contrast in near-total darkness; a Near-Infrared (NIR) camera improves nighttime robustness.
+- **Future Work:** Integrate lightweight 3D facial landmarks (EAR/MAR fusion), head-pose pitch tracking for nodding, and INT8 quantization for embedded deployment (e.g., Raspberry Pi).
