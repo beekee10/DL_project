@@ -148,14 +148,20 @@ pip install -r requirements.txt
 
 ### 2. Run Real-Time Webcam Detection (Pre-Trained Model Included)
 ```powershell
-python main.py --mode webcam --alarm-threshold 15
+python main.py --mode webcam --alarm-threshold 12
 ```
 Optional flags:
 - `--video-source 0` (webcam index or path to a video file)
 - `--save-video outputs/demo.avi` (record annotated output video)
-- Press **`q`** or **`ESC`** to quit and view the session summary.
+- Press **`c`** to reset eye/head baseline, or **`q`** / **`ESC`** to quit.
 
-### 3. Headless Simulation Test (No Webcam Needed)
+### 3. Run the Browser Web Dashboard (FastAPI Frontend)
+```powershell
+python main.py --mode web
+```
+Then open `http://127.0.0.1:8000` in your browser for live video streaming, Start/Stop/Recalibrate buttons, an adjustable alarm threshold slider, and real-time EAR / Pitch / CNN telemetry.
+
+### 4. Headless Simulation Test (No Webcam Needed)
 ```powershell
 python main.py --mode simulation
 ```

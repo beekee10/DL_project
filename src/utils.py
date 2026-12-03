@@ -198,37 +198,67 @@ def draw_detection_hud(
 
 
 # =====================================================================
-# Threaded Asynchronous Audio Alarm
+# Threaded Asynchronous Audio Alarm (Starts & Stops Immediately)
 # =====================================================================
 class AlarmManager:
-    """Plays non-blocking audio alerts in a daemon thread so video FPS stays high."""
+    """
+    Plays non-blocking audio alerts ONLY while drowsiness is active,
+    and stops playback immediately when the driver becomes Alert.
+    """
 
-    def __init__(self, wav_path: str = "outputs/alert.wav", beep_freq: int = 2000, beep_dur_ms: int = 450):
+    def __init__(self, wav_path: str = "outputs/alert.wav", beep_freq: int = 2000, beep_dur_ms: int = 300):
         self.wav_path = wav_path
         self.beep_freq = beep_freq
         self.beep_dur_ms = beep_dur_ms
         self.is_playing = False
+        self._stop_event = threading.Event()
         self._lock = threading.Lock()
 
-    def _play_sound_worker(self):
+    def _fallback_beep_loop(self):
+        """Loop short beeps on non-Windows platforms until stop() is called."""
         try:
-            if HAS_WINSOUND:
-                if os.path.exists(self.wav_path):
-                    winsound.PlaySound(self.wav_path, winsound.SND_FILENAME)
-                else:
-                    winsound.Beep(self.beep_freq, self.beep_dur_ms)
-            else:
+            while not self._stop_event.is_set():
                 print("\a", end="", flush=True)
-                time.sleep(self.beep_dur_ms / 1000.0)
-        except Exception:
-            pass
+                self._stop_event.wait(0.35)
         finally:
             with self._lock:
                 self.is_playing = False
 
     def trigger(self):
-        """Triggers the audio alarm if not already playing."""
+        """Starts looping the alarm sound if not already playing."""
+        with self._lock:
+            if self.is_playing:
+                return
+            self.is_playing = True
+            self._stop_event.clear()
+            if HAS_WINSOUND:
+                if os.path.exists(self.wav_path):
+                    winsound.PlaySound(
+                        self.wav_path,
+                        winsound.SND_FILENAME | winsound.SND_ASYNC | winsound.SND_LOOP,
+                    )
+                else:
+                    def _beep_loop():
+                        try:
+                            while not self._stop_event.is_set():
+                                winsound.Beep(self.beep_freq, self.beep_dur_ms)
+                                self._stop_event.wait(0.05)
+                        finally:
+                            with self._lock:
+                                self.is_playing = False
+                    threading.Thread(target=_beep_loop, daemon=True).start()
+            else:
+                threading.Thread(target=self._fallback_beep_loop, daemon=True).start()
+
+    def stop(self):
+        """Stops the alarm sound immediately when drowsiness clears or app exits."""
         with self._lock:
             if not self.is_playing:
-                self.is_playing = True
-                threading.Thread(target=self._play_sound_worker, daemon=True).start()
+                return
+            self._stop_event.set()
+            if HAS_WINSOUND:
+                try:
+                    winsound.PlaySound(None, winsound.SND_PURGE)
+                except Exception:
+                    pass
+            self.is_playing = False

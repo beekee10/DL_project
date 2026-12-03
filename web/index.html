@@ -1,0 +1,311 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Driver Drowsiness Detection Dashboard</title>
+  <style>
+    :root {
+      --bg: #0b1120;
+      --card: #111827;
+      --border: #1f2937;
+      --text: #f3f4f6;
+      --muted: #9ca3af;
+      --green: #22c55e;
+      --yellow: #f59e0b;
+      --red: #ef4444;
+      --blue: #3b82f6;
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      min-height: 100vh;
+      padding: 20px;
+    }
+    .container { max-width: 1180px; margin: 0 auto; }
+    header {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      margin-bottom: 18px;
+      padding-bottom: 14px;
+      border-bottom: 1px solid var(--border);
+      flex-wrap: wrap;
+      gap: 12px;
+    }
+    h1 { font-size: 1.35rem; font-weight: 700; letter-spacing: -0.02em; }
+    .subtitle { font-size: 0.85rem; color: var(--muted); margin-top: 2px; }
+    .badge {
+      padding: 6px 14px;
+      border-radius: 999px;
+      font-weight: 700;
+      font-size: 0.85rem;
+      background: #1f2937;
+      color: var(--muted);
+      border: 1px solid var(--border);
+    }
+    .badge.alert { background: rgba(34, 197, 94, 0.15); color: var(--green); border-color: rgba(34, 197, 94, 0.4); }
+    .badge.warn { background: rgba(245, 158, 11, 0.15); color: var(--yellow); border-color: rgba(245, 158, 11, 0.4); }
+    .badge.danger {
+      background: rgba(239, 68, 68, 0.22);
+      color: #fca5a5;
+      border-color: var(--red);
+      animation: pulse 0.8s infinite alternate;
+    }
+    @keyframes pulse { from { box-shadow: 0 0 0 rgba(239, 68, 68, 0.2); } to { box-shadow: 0 0 18px rgba(239, 68, 68, 0.65); } }
+
+    .grid {
+      display: grid;
+      grid-template-columns: 1.65fr 1fr;
+      gap: 18px;
+    }
+    @media (max-width: 900px) { .grid { grid-template-columns: 1fr; } }
+
+    .card {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 16px;
+    }
+    .video-wrap {
+      position: relative;
+      background: #030712;
+      border-radius: 8px;
+      overflow: hidden;
+      aspect-ratio: 4 / 3;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      border: 1px solid var(--border);
+    }
+    .video-wrap img { width: 100%; height: 100%; object-fit: contain; display: none; }
+    .placeholder { color: var(--muted); text-align: center; padding: 24px; font-size: 0.95rem; }
+
+    .controls {
+      display: flex;
+      gap: 10px;
+      margin-top: 14px;
+      flex-wrap: wrap;
+      align-items: center;
+    }
+    button {
+      padding: 9px 16px;
+      border-radius: 8px;
+      border: none;
+      font-weight: 600;
+      font-size: 0.88rem;
+      cursor: pointer;
+      transition: opacity 0.15s;
+    }
+    button:hover { opacity: 0.9; }
+    button:disabled { opacity: 0.45; cursor: not-allowed; }
+    .btn-start { background: var(--green); color: #052e16; }
+    .btn-stop { background: var(--red); color: #fff; }
+    .btn-sec { background: #1f2937; color: var(--text); border: 1px solid #374151; }
+
+    .slider-row {
+      margin-top: 14px;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 12px;
+      font-size: 0.85rem;
+      color: var(--muted);
+    }
+    input[type="range"] { flex: 1; accent-color: var(--blue); }
+
+    .metric-grid {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 10px;
+      margin-bottom: 14px;
+    }
+    .metric {
+      background: #0f172a;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 12px;
+    }
+    .metric-label { font-size: 0.75rem; color: var(--muted); text-transform: uppercase; letter-spacing: 0.04em; }
+    .metric-val { font-size: 1.25rem; font-weight: 700; margin-top: 4px; }
+
+    .progress-wrap { margin: 12px 0 16px; }
+    .progress-header { display: flex; justify-content: space-between; font-size: 0.82rem; color: var(--muted); margin-bottom: 6px; }
+    .progress-bar { height: 10px; background: #1f2937; border-radius: 999px; overflow: hidden; }
+    .progress-fill { height: 100%; width: 0%; background: var(--green); transition: width 0.15s, background 0.15s; }
+
+    .session-box {
+      border-top: 1px solid var(--border);
+      padding-top: 12px;
+      font-size: 0.85rem;
+      color: var(--muted);
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 8px;
+      text-align: center;
+    }
+    .session-box strong { display: block; color: var(--text); font-size: 1.05rem; margin-top: 2px; }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <header>
+      <div>
+        <h1>Driver Drowsiness Detection System</h1>
+        <div class="subtitle">Real-time PyTorch / ONNX CNN + MediaPipe 3D Facial Landmarks</div>
+      </div>
+      <div id="statusBadge" class="badge">CAMERA STOPPED</div>
+    </header>
+
+    <div class="grid">
+      <div class="card">
+        <div class="video-wrap">
+          <img id="videoFeed" alt="Live Webcam Feed" />
+          <div id="placeholder" class="placeholder">
+            Click <strong>Start Camera</strong> below to begin real-time drowsiness monitoring.
+          </div>
+        </div>
+
+        <div class="controls">
+          <button id="btnStart" class="btn-start" onclick="startCamera()">Start Camera</button>
+          <button id="btnStop" class="btn-stop" onclick="stopCamera()" disabled>Stop Camera</button>
+          <button id="btnCal" class="btn-sec" onclick="recalibrate()" disabled>Recalibrate Baseline</button>
+        </div>
+
+        <div class="slider-row">
+          <span>Alarm Threshold: <strong id="threshLabel" style="color:#f3f4f6">12</strong> frames</span>
+          <input id="threshSlider" type="range" min="5" max="30" value="12" oninput="updateThreshold(this.value)" />
+        </div>
+      </div>
+
+      <div class="card">
+        <h2 style="font-size:1rem; margin-bottom:12px;">Live Driver Telemetry</h2>
+        <div class="metric-grid">
+          <div class="metric">
+            <div class="metric-label">Eye Aspect Ratio</div>
+            <div id="mEar" class="metric-val">--</div>
+          </div>
+          <div class="metric">
+            <div class="metric-label">Head Pitch</div>
+            <div id="mPitch" class="metric-val">--</div>
+          </div>
+          <div class="metric">
+            <div class="metric-label">ONNX CNN Drowsy</div>
+            <div id="mCnn" class="metric-val">--</div>
+          </div>
+          <div class="metric">
+            <div class="metric-label">Stream FPS</div>
+            <div id="mFps" class="metric-val">--</div>
+          </div>
+        </div>
+
+        <div class="metric" style="margin-bottom:12px;">
+          <div class="metric-label">Detected State & Trigger Cue</div>
+          <div id="mReason" class="metric-val" style="font-size:1.05rem;">Waiting to start...</div>
+        </div>
+
+        <div class="progress-wrap">
+          <div class="progress-header">
+            <span>Consecutive Drowsy Frames</span>
+            <span id="mCounter">0 / 12</span>
+          </div>
+          <div class="progress-bar">
+            <div id="mProgress" class="progress-fill"></div>
+          </div>
+        </div>
+
+        <div class="session-box">
+          <div>Frames<strong id="sFrames">0</strong></div>
+          <div>Drowsy<strong id="sDrowsy">0</strong></div>
+          <div>Alarms<strong id="sAlarms">0</strong></div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    const videoFeed = document.getElementById("videoFeed");
+    const placeholder = document.getElementById("placeholder");
+    const btnStart = document.getElementById("btnStart");
+    const btnStop = document.getElementById("btnStop");
+    const btnCal = document.getElementById("btnCal");
+
+    async function startCamera() {
+      btnStart.disabled = true;
+      await fetch("/start", { method: "POST" });
+      videoFeed.src = "/video_feed?t=" + Date.now();
+      videoFeed.style.display = "block";
+      placeholder.style.display = "none";
+      btnStop.disabled = false;
+      btnCal.disabled = false;
+    }
+
+    async function stopCamera() {
+      btnStop.disabled = true;
+      btnCal.disabled = true;
+      await fetch("/stop", { method: "POST" });
+      videoFeed.src = "";
+      videoFeed.style.display = "none";
+      placeholder.style.display = "block";
+      btnStart.disabled = false;
+    }
+
+    async function recalibrate() {
+      await fetch("/recalibrate", { method: "POST" });
+    }
+
+    async function updateThreshold(val) {
+      document.getElementById("threshLabel").textContent = val;
+      await fetch(`/config?threshold=${val}`, { method: "POST" });
+    }
+
+    async function pollStatus() {
+      try {
+        const res = await fetch("/status");
+        const d = await res.json();
+
+        const badge = document.getElementById("statusBadge");
+        if (!d.running) {
+          badge.textContent = "CAMERA STOPPED";
+          badge.className = "badge";
+          btnStart.disabled = false;
+          btnStop.disabled = true;
+          btnCal.disabled = true;
+        } else if (d.alarm_active) {
+          badge.textContent = `!!! DROWSY (${d.reason || "ALERT"}) !!!`;
+          badge.className = "badge danger";
+        } else if (d.state === "Drowsy") {
+          badge.textContent = `DROWSY (${d.drowsy_counter}/${d.alarm_threshold})`;
+          badge.className = "badge warn";
+        } else if (d.state === "Alert") {
+          badge.textContent = `ALERT (${Math.round(d.confidence * 100)}%)`;
+          badge.className = "badge alert";
+        } else {
+          badge.textContent = d.state.toUpperCase();
+          badge.className = "badge";
+        }
+
+        document.getElementById("mEar").textContent = d.ear !== null ? d.ear.toFixed(2) : "--";
+        document.getElementById("mPitch").textContent = d.pitch !== null ? `${d.pitch >= 0 ? "+" : ""}${d.pitch.toFixed(1)}°` : "--";
+        document.getElementById("mCnn").textContent = d.cnn_prob !== null ? `${Math.round(d.cnn_prob * 100)}%` : "--";
+        document.getElementById("mFps").textContent = d.running ? d.fps.toFixed(1) : "--";
+        document.getElementById("mReason").textContent = d.running ? (d.reason || (d.state === "Alert" ? "Eyes Open & Attentive" : d.state)) : "Camera stopped";
+
+        document.getElementById("mCounter").textContent = `${d.drowsy_counter} / ${d.alarm_threshold}`;
+        const pct = Math.min(100, (d.drowsy_counter / Math.max(d.alarm_threshold, 1)) * 100);
+        const bar = document.getElementById("mProgress");
+        bar.style.width = `${pct}%`;
+        bar.style.background = d.alarm_active ? "var(--red)" : (pct > 35 ? "var(--yellow)" : "var(--green)");
+
+        document.getElementById("sFrames").textContent = d.total_frames;
+        document.getElementById("sDrowsy").textContent = d.drowsy_frames;
+        document.getElementById("sAlarms").textContent = d.alarm_triggers;
+      } catch (e) {}
+    }
+
+    setInterval(pollStatus, 200);
+  </script>
+</body>
+</html>

@@ -156,6 +156,7 @@ class DrowsinessDetector:
         self.neutral_pitch = 0.0
         self.drowsy_counter = 0
         self.alarm_active = False
+        self.alarm_manager.stop()
         print("[INFO] Pose/eye baseline reset. Look straight ahead naturally for ~1 second.")
 
     def _predict_cnn_face(self, face_bgr: np.ndarray) -> Tuple[float, float]:
@@ -297,18 +298,19 @@ class DrowsinessDetector:
                     if yawning:
                         cue_scores.append(float(np.clip(max(jaw_open, mar), 0.70, 0.99)))
                     confidence = float(max(cue_scores))
-                    self.drowsy_counter += 1
+                    self.drowsy_counter = min(self.drowsy_counter + 1, self.alarm_threshold + 2)
                 else:
                     state = "Alert"
                     reason = ""
                     confidence = float(np.clip(1.0 - max(blink_score * 0.5, cnn_drowsy * 0.35), 0.75, 0.99))
-                    self.drowsy_counter = max(0, self.drowsy_counter - 2)
+                    self.drowsy_counter = max(0, min(self.drowsy_counter, self.alarm_threshold) - 4)
 
                 if self.drowsy_counter >= self.alarm_threshold:
                     self.alarm_active = True
                     self.alarm_manager.trigger()
                 else:
                     self.alarm_active = False
+                    self.alarm_manager.stop()
 
                 return state, reason, confidence, face_box, ear, pitch, cnn_drowsy, [left_pts, right_pts]
 
@@ -318,22 +320,27 @@ class DrowsinessDetector:
                 or self.last_face_cy_norm > 0.55
                 or self.drowsy_counter >= 3
             ):
-                self.drowsy_counter += 1
+                self.drowsy_counter = min(self.drowsy_counter + 1, self.alarm_threshold + 2)
                 if self.drowsy_counter >= self.alarm_threshold:
                     self.alarm_active = True
                     self.alarm_manager.trigger()
+                else:
+                    self.alarm_active = False
+                    self.alarm_manager.stop()
                 return "Drowsy", "Head Dropped", 0.90, None, None, self.last_pitch, None, None
 
-            self.drowsy_counter = max(0, self.drowsy_counter - 1)
+            self.drowsy_counter = max(0, min(self.drowsy_counter, self.alarm_threshold) - 3)
             self.alarm_active = False
+            self.alarm_manager.stop()
             return "Searching...", "", 0.0, None, None, None, None, None
 
         # --- Path 2: Haar Cascade + ONNX/PyTorch Fallback ---
         gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
         faces = self.face_cascade.detectMultiScale(gray, 1.1, 4, minSize=(70, 70)) if self.face_cascade else []
         if len(faces) == 0:
-            self.drowsy_counter = max(0, self.drowsy_counter - 1)
+            self.drowsy_counter = max(0, min(self.drowsy_counter, self.alarm_threshold) - 3)
             self.alarm_active = False
+            self.alarm_manager.stop()
             return "Searching...", "", 0.0, None, None, None, None, None
 
         faces = sorted(faces, key=lambda b: b[2] * b[3], reverse=True)
@@ -343,10 +350,10 @@ class DrowsinessDetector:
         alert_prob, drowsy_prob = self._predict_cnn_face(face_crop)
 
         if drowsy_prob >= 0.55:
-            self.drowsy_counter += 1
+            self.drowsy_counter = min(self.drowsy_counter + 1, self.alarm_threshold + 2)
             state, reason, conf = "Drowsy", "CNN Face", drowsy_prob
         else:
-            self.drowsy_counter = max(0, self.drowsy_counter - 1)
+            self.drowsy_counter = max(0, min(self.drowsy_counter, self.alarm_threshold) - 4)
             state, reason, conf = "Alert", "", alert_prob
 
         if self.drowsy_counter >= self.alarm_threshold:
@@ -354,6 +361,7 @@ class DrowsinessDetector:
             self.alarm_manager.trigger()
         else:
             self.alarm_active = False
+            self.alarm_manager.stop()
 
         return state, reason, conf, face_box, None, None, drowsy_prob, None
 
@@ -439,6 +447,7 @@ class DrowsinessDetector:
                     elif key == ord("q") or key == 27:
                         break
         finally:
+            self.alarm_manager.stop()
             cap.release()
             if writer is not None:
                 writer.release()

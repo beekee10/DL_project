@@ -23,7 +23,10 @@ Usage Examples:
   # 7. Record demo video:
   python main.py --mode webcam --save-video outputs/demo.avi
 
-  # 8. Headless simulation verification (no camera required):
+  # 8. Launch browser web dashboard frontend:
+  python main.py --mode web
+
+  # 9. Headless simulation verification (no camera required):
   python main.py --mode simulation
 
 Author: Driver Drowsiness Detection System
@@ -41,6 +44,7 @@ from src.train import run_training
 from src.evaluate import evaluate_model
 from src.inference import DrowsinessDetector
 from src.advanced import export_to_onnx, visualize_gradcam, benchmark_inference
+from web_app import run_web_server
 
 
 def parse_arguments():
@@ -52,7 +56,7 @@ def parse_arguments():
         "--mode",
         type=str,
         default="webcam",
-        choices=["download-data", "prep-data", "train", "evaluate", "webcam", "simulation", "advanced", "all"],
+        choices=["download-data", "prep-data", "train", "evaluate", "webcam", "web", "simulation", "advanced", "all"],
         help="Pipeline phase to execute (default: webcam)",
     )
     parser.add_argument(
@@ -86,6 +90,12 @@ def parse_arguments():
         type=str,
         default=None,
         help="Optional path to save annotated webcam output (e.g. outputs/demo.avi)",
+    )
+    parser.add_argument(
+        "--port",
+        type=int,
+        default=8000,
+        help="Port for the FastAPI web dashboard in --mode web (default: 8000)",
     )
     return parser.parse_args()
 
@@ -126,6 +136,10 @@ def main():
         print("\n>>> Phase 5: Launching Real-Time Webcam Detection...")
         detector = DrowsinessDetector(alarm_threshold=args.alarm_threshold)
         detector.run_webcam(video_source=args.video_source, save_video=args.save_video)
+
+    elif args.mode == "web":
+        print("\n>>> Phase 5: Launching FastAPI Web Dashboard...")
+        run_web_server(port=args.port, video_source=args.video_source, alarm_threshold=args.alarm_threshold)
 
     elif args.mode in ["simulation", "all"]:
         print("\n>>> Phase 5: Running Inference Engine Simulation...")
