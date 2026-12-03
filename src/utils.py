@@ -1,13 +1,14 @@
 """
 utils.py - Preprocessing, Real-Time HUD Overlay, and Asynchronous Audio Alarm.
 
-This module provides:
+Provides:
 1. `preprocess_roi`: Formats an OpenCV face crop into a (1, 1, 80, 80) PyTorch
    tensor matching the exact training normalization (Grayscale -> 80x80 -> [-1, 1]).
-2. `draw_detection_hud`: Draws face bounding boxes, status panel, confidence bar,
-   temporal debounce counter, FPS telemetry, and flashing drowsiness warning banner.
-3. `AlarmManager`: Non-blocking threaded audio alert player so the webcam stream
-   stays responsive without dropping frames.
+2. `compute_eye_aspect_ratio`: Computes geometric Eye Aspect Ratio (EAR) from 6 eye landmarks.
+3. `compute_mouth_aspect_ratio`: Computes geometric Mouth Aspect Ratio (MAR) from mouth landmarks.
+4. `draw_detection_hud`: Draws face bounding box, eye contours, EAR, Head Pitch, CNN %,
+   temporal debounce counter, FPS telemetry, and flashing drowsiness alert banner.
+5. `AlarmManager`: Non-blocking threaded audio alert player.
 
 Author: Driver Drowsiness Detection System
 """
@@ -15,7 +16,7 @@ Author: Driver Drowsiness Detection System
 import os
 import threading
 import time
-from typing import Optional, Tuple
+from typing import List, Optional, Tuple
 
 import cv2
 import numpy as np
@@ -52,18 +53,52 @@ def preprocess_roi(
 
 
 # =====================================================================
+# Geometric Ocular & Mouth Aspect Ratios
+# =====================================================================
+def compute_eye_aspect_ratio(eye_points: np.ndarray) -> float:
+    """
+    Computes Eye Aspect Ratio (EAR) from 6 ordered (x, y) eye contour points:
+      EAR = (||p2 - p6|| + ||p3 - p5||) / (2 * ||p1 - p4||)
+    Open eye: ~0.25 - 0.38 | Closed eye: < 0.20
+    """
+    if eye_points is None or len(eye_points) != 6:
+        return 0.30
+    v1 = np.linalg.norm(eye_points[1] - eye_points[5])
+    v2 = np.linalg.norm(eye_points[2] - eye_points[4])
+    horiz = np.linalg.norm(eye_points[0] - eye_points[3])
+    return float((v1 + v2) / (2.0 * max(horiz, 1e-6)))
+
+
+def compute_mouth_aspect_ratio(mouth_points: np.ndarray) -> float:
+    """
+    Computes Mouth Aspect Ratio (MAR) from 4 ordered points [left, right, top, bottom].
+    Normal mouth: ~0.05 - 0.25 | Yawning: > 0.55
+    """
+    if mouth_points is None or len(mouth_points) != 4:
+        return 0.10
+    vert = np.linalg.norm(mouth_points[2] - mouth_points[3])
+    horiz = np.linalg.norm(mouth_points[0] - mouth_points[1])
+    return float(vert / max(horiz, 1e-6))
+
+
+# =====================================================================
 # Real-Time HUD Overlay
 # =====================================================================
 def draw_detection_hud(
     frame: np.ndarray,
     face_box: Optional[Tuple[int, int, int, int]],
     state: str,
+    reason: str,
     confidence: float,
     drowsy_counter: int,
     alarm_threshold: int,
     alarm_active: bool,
     fps: float,
-    backend_name: str = "ONNX"
+    ear: Optional[float] = None,
+    pitch: Optional[float] = None,
+    cnn_drowsy_prob: Optional[float] = None,
+    eye_contours: Optional[List[np.ndarray]] = None,
+    backend_name: str = "Hybrid"
 ) -> np.ndarray:
     """
     Draws clean, high-contrast telemetry overlays on the webcam frame:
@@ -84,10 +119,16 @@ def draw_detection_hud(
         theme_color = (0, 220, 50)      # Green
         status_label = "ALERT"
     else:
-        theme_color = (200, 200, 200)   # Neutral gray
+        theme_color = (200, 200, 200)
         status_label = state.upper()
 
-    # 1. Face Bounding Box + Label
+    # 1. Eye landmark contours
+    if eye_contours:
+        for pts in eye_contours:
+            pts_int = pts.astype(np.int32).reshape((-1, 1, 2))
+            cv2.polylines(frame, [pts_int], isClosed=True, color=theme_color, thickness=1)
+
+    # 2. Face Bounding Box + Label
     if face_box is not None:
         fx, fy, fw, fh = face_box
         cv2.rectangle(frame, (fx, fy), (fx + fw, fy + fh), theme_color, 2)
@@ -97,56 +138,58 @@ def draw_detection_hud(
         cv2.line(frame, (fx + fw, fy), (fx + fw - c_len, fy), theme_color, 4)
         cv2.line(frame, (fx + fw, fy), (fx + fw, fy + c_len), theme_color, 4)
 
-        box_text = f"{state} ({confidence * 100:.1f}%)"
+        box_text = f"{state} ({confidence * 100:.0f}%)"
+        if reason and state == "Drowsy":
+            box_text = f"{reason} ({confidence * 100:.0f}%)"
         cv2.putText(
-            frame, box_text, (fx, max(fy - 10, 95)),
-            cv2.FONT_HERSHEY_SIMPLEX, 0.6, theme_color, 2
+            frame, box_text, (fx, max(fy - 10, 100)),
+            cv2.FONT_HERSHEY_SIMPLEX, 0.58, theme_color, 2
         )
 
-    # 2. Semi-Transparent Top Dashboard Bar
-    cv2.rectangle(overlay, (0, 0), (w, 82), (20, 20, 20), -1)
-    cv2.addWeighted(overlay, 0.75, frame, 0.25, 0, frame)
+    # 3. Semi-Transparent Top Dashboard Bar
+    cv2.rectangle(overlay, (0, 0), (w, 88), (18, 18, 18), -1)
+    cv2.addWeighted(overlay, 0.78, frame, 0.22, 0, frame)
 
-    # Status text & confidence
-    cv2.putText(frame, "STATUS:", (15, 30), cv2.FONT_HERSHEY_DUPLEX, 0.55, (200, 200, 200), 1)
-    conf_text = f"{status_label} ({confidence * 100:.1f}%)" if face_box is not None else status_label
-    cv2.putText(frame, conf_text, (98, 30), cv2.FONT_HERSHEY_DUPLEX, 0.7, theme_color, 2)
+    # Status text & reason
+    cv2.putText(frame, "STATUS:", (14, 28), cv2.FONT_HERSHEY_DUPLEX, 0.52, (200, 200, 200), 1)
+    status_full = f"{status_label}" + (f" [{reason}]" if reason and state == "Drowsy" else "")
+    cv2.putText(frame, status_full, (92, 28), cv2.FONT_HERSHEY_DUPLEX, 0.65, theme_color, 2)
 
-    # Confidence Bar
-    bar_cx, bar_cy, bar_cw, bar_ch = 15, 48, 150, 12
-    cv2.putText(frame, "CONFIDENCE", (bar_cx, bar_cy + 25), cv2.FONT_HERSHEY_SIMPLEX, 0.38, (180, 180, 180), 1)
-    cv2.rectangle(frame, (bar_cx, bar_cy), (bar_cx + bar_cw, bar_cy + bar_ch), (80, 80, 80), 1)
-    conf_fill = int(np.clip(confidence, 0.0, 1.0) * bar_cw)
-    cv2.rectangle(frame, (bar_cx + 1, bar_cy + 1), (bar_cx + conf_fill, bar_cy + bar_ch - 1), theme_color, -1)
-
-    # Consecutive Drowsy Debounce Counter Bar
-    deb_x, deb_y, deb_w, deb_h = 195, 48, 170, 12
-    cv2.putText(
-        frame, f"DROWSY COUNTER: {drowsy_counter}/{alarm_threshold}",
-        (deb_x, deb_y + 25), cv2.FONT_HERSHEY_SIMPLEX, 0.38, (220, 220, 220), 1
-    )
-    cv2.rectangle(frame, (deb_x, deb_y), (deb_x + deb_w, deb_y + deb_h), (80, 80, 80), 1)
+    # Debounce Progress Bar
+    deb_x, deb_y, deb_w, deb_h = 14, 46, 180, 13
+    cv2.rectangle(frame, (deb_x, deb_y), (deb_x + deb_w, deb_y + deb_h), (85, 85, 85), 1)
     progress = min(drowsy_counter / max(alarm_threshold, 1), 1.0)
     fill_w = int(progress * deb_w)
     bar_color = (0, 220, 50) if progress < 0.4 else ((0, 200, 255) if progress < 1.0 else (0, 0, 255))
     cv2.rectangle(frame, (deb_x + 1, deb_y + 1), (deb_x + fill_w, deb_y + deb_h - 1), bar_color, -1)
+    cv2.putText(
+        frame, f"DROWSY FRAMES: {drowsy_counter}/{alarm_threshold}",
+        (deb_x, deb_y + 29), cv2.FONT_HERSHEY_SIMPLEX, 0.40, (220, 220, 220), 1
+    )
 
-    # FPS & Runtime Engine Telemetry (Top Right)
-    cv2.putText(frame, f"FPS: {fps:.1f}", (w - 115, 28), cv2.FONT_HERSHEY_DUPLEX, 0.58, (0, 255, 255), 1)
-    cv2.putText(frame, f"Engine: {backend_name} | [Q] Quit", (w - 195, 58), cv2.FONT_HERSHEY_SIMPLEX, 0.42, (180, 180, 180), 1)
+    # Live Telemetry (EAR, Pitch, CNN)
+    ear_txt = f"EAR: {ear:.2f}" if ear is not None else "EAR: --"
+    pitch_txt = f"Pitch: {pitch:+.1f} deg" if pitch is not None else "Pitch: --"
+    cnn_txt = f"CNN Drowsy: {cnn_drowsy_prob * 100:.0f}%" if cnn_drowsy_prob is not None else "CNN: --"
+    cv2.putText(frame, f"{ear_txt}  |  {pitch_txt}  |  {cnn_txt}", (215, 57), cv2.FONT_HERSHEY_SIMPLEX, 0.44, (220, 230, 240), 1)
 
-    # 3. Bottom Flashing Alarm Warning Banner
+    # FPS & Controls (Top Right)
+    cv2.putText(frame, f"FPS: {fps:.1f}", (w - 110, 28), cv2.FONT_HERSHEY_DUPLEX, 0.56, (0, 255, 255), 1)
+    cv2.putText(frame, f"{backend_name} | [C] Recalibrate [Q] Quit", (w - 255, 76), cv2.FONT_HERSHEY_SIMPLEX, 0.38, (180, 180, 180), 1)
+
+    # 4. Bottom Flashing Alarm Warning Banner
     if alarm_active:
         banner_h = 56
         sub_overlay = frame.copy()
         cv2.rectangle(sub_overlay, (0, h - banner_h), (w, h), (0, 0, 220), -1)
         cv2.addWeighted(sub_overlay, 0.85, frame, 0.15, 0, frame)
+        warn_msg = f"*** WAKE UP! DROWSINESS DETECTED ({reason.upper()}) ***" if reason else "*** WAKE UP! DROWSINESS DETECTED! ***"
         cv2.putText(
             frame,
-            "*** WARNING: DROWSINESS DETECTED! WAKE UP! ***",
-            (max(20, w // 2 - 270), h - 20),
+            warn_msg,
+            (max(15, w // 2 - 285), h - 20),
             cv2.FONT_HERSHEY_DUPLEX,
-            0.7,
+            0.65,
             (255, 255, 255),
             2
         )

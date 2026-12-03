@@ -6,9 +6,9 @@
 [![ONNX](https://img.shields.io/badge/ONNX-Deployment-005CED.svg)](https://onnx.ai/)
 [![License](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 
-A real-time Driver Drowsiness Detection System built with **Python**, **PyTorch**, **ONNX**, and **OpenCV**. A compact CNN classifies the driver's face as `Alert` or `Drowsy` on every frame, while a temporal debounce counter filters out natural blinks and triggers a non-blocking audible alarm only when drowsiness persists.
+A real-time Driver Drowsiness Detection System built with **Python**, **PyTorch**, **ONNX**, **MediaPipe**, and **OpenCV**. It combines a **3D Facial Landmark tracker** (measuring Eye Aspect Ratio, eye-blink blendshapes, yawning, and 3D head pitch for nodding off) with a **custom PyTorch/ONNX CNN** trained on the Driver Drowsiness Dataset (DDD). A temporal debounce counter suppresses quick blinks and triggers a non-blocking audible alarm only when drowsiness persists.
 
-The model is trained in PyTorch on the **Driver Drowsiness Dataset (DDD)**, exported to a self-contained **3.22 MB ONNX** file, and served at inference time via **OpenCV's C++ DNN engine** (with automatic PyTorch fallback).
+The CNN is trained in PyTorch on the **Driver Drowsiness Dataset (DDD)**, exported to a self-contained **3.22 MB ONNX** file, and served at inference time via **OpenCV's C++ DNN engine** alongside MediaPipe Face Landmarker (`models/face_landmarker.task`).
 
 ---
 
@@ -29,10 +29,10 @@ The model is trained in PyTorch on the **Driver Drowsiness Dataset (DDD)**, expo
 
 Driver fatigue and microsleep contribute significantly to severe road accidents. This project implements a beginner-friendly, end-to-end computer vision pipeline designed to run in real time on standard CPU hardware:
 
-- **Full-Face Classification (`80×80` Grayscale):** Aligns 1:1 with the Haar face bounding box and captures both ocular fatigue and yawning cues.
+- **Hybrid Multi-Cue Real-Time Detection:** Combines **MediaPipe 3D Face Landmarks** (Eye Aspect Ratio `EAR`, `eyeBlink` blendshapes, Mouth Aspect Ratio / `jawOpen` for yawning, and 3D **Head Pitch** for nodding down) with **`80×80` ONNX CNN** face classification.
+- **Head-Down & Glasses Robust:** 3D landmarks continue tracking accurately when tilting the head down or wearing glasses, overcoming frontal Haar Cascade drop-offs.
 - **Temporal Debouncing:** Tracks consecutive drowsy frames (`alarm_threshold=15`) so natural blinks do not cause false alarms.
 - **Non-Blocking Audio Alarm:** Dispatches `outputs/alert.wav` (or system beep fallback) in a background daemon thread so video FPS stays smooth.
-- **Zero-PyTorch Inference Ready:** Runs directly from `models/drowsiness_cnn.onnx` using OpenCV DNN (`0.80 ms` mean CNN latency).
 
 ---
 
@@ -58,11 +58,12 @@ models/best_model.pth ──export──► models/drowsiness_cnn.onnx (3.22 MB)
                         Webcam Stream (OpenCV VideoCapture)
                                     │
                                     ▼
-                        Haar Cascade Face Detection
-                                    │
-                                    ▼
-                    80×80 Grayscale Face Crop → ONNX DNN
-                                    │
+             MediaPipe 3D Face Landmarker (+ Haar Fallback)
+                    │                               │
+                    ▼                               ▼
+        EAR / Blink / Yawn / 3D Pitch    80×80 Face Crop → ONNX CNN
+                    │                               │
+                    └───────────────┬───────────────┘
                                     ▼
                     Temporal Debounce Counter (15 frames)
                          ├── < 15: Alert / Warning HUD
@@ -107,6 +108,7 @@ DL/
 ├── models/
 │   ├── best_model.pth                     # Trained PyTorch checkpoint (Epoch 10)
 │   ├── drowsiness_cnn.onnx                # Exported ONNX model (3.22 MB)
+│   ├── face_landmarker.task               # MediaPipe 3D Face Landmarker (3.76 MB)
 │   ├── haarcascade_frontalface_default.xml
 │   └── haarcascade_eye.xml
 ├── outputs/
