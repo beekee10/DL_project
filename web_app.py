@@ -4,7 +4,7 @@ web_app.py - Lightweight FastAPI Web Frontend for Driver Drowsiness Detection.
 Provides a clean browser-based dashboard (`http://127.0.0.1:8000`) with:
 - Live MJPEG webcam video stream with landmarks, HUD, and bounding boxes (`/video_feed`)
 - Real-time JSON telemetry (`/status`)
-- Start / Stop / Recalibrate / Threshold controls (`/start`, `/stop`, `/recalibrate`, `/config`)
+- Start / Stop / Threshold controls (`/start`, `/stop`, `/config`)
 
 Author: Driver Drowsiness Detection System
 """
@@ -32,7 +32,7 @@ app = FastAPI(title="Driver Drowsiness Detection Dashboard")
 class CameraSessionManager:
     """Thread-safe webcam & detector loop powering the FastAPI web frontend."""
 
-    def __init__(self, video_source: int = 0, alarm_threshold: int = 12):
+    def __init__(self, video_source: int = 0, alarm_threshold: int = 15):
         self.video_source = video_source
         self.alarm_threshold = alarm_threshold
         self.detector: Optional[DrowsinessDetector] = None
@@ -47,7 +47,6 @@ class CameraSessionManager:
             "reason": "",
             "confidence": 0.0,
             "ear": None,
-            "pitch": None,
             "cnn_prob": None,
             "fps": 0.0,
             "drowsy_counter": 0,
@@ -78,32 +77,59 @@ class CameraSessionManager:
                 raise RuntimeError(f"Could not open camera index {self.video_source}.")
 
             self.running = True
+            self.latest_jpeg = None
             self.telemetry["running"] = True
+            self.telemetry["state"] = "Starting"
+            self.telemetry["reason"] = ""
+            self.telemetry["confidence"] = 0.0
+            self.telemetry["ear"] = None
+            self.telemetry["cnn_prob"] = None
+            self.telemetry["fps"] = 0.0
+            self.telemetry["drowsy_counter"] = 0
+            self.telemetry["alarm_active"] = False
             self.telemetry["total_frames"] = 0
             self.telemetry["drowsy_frames"] = 0
             self.telemetry["alarm_triggers"] = 0
             self._thread = threading.Thread(target=self._capture_loop, daemon=True)
             self._thread.start()
 
+    def _reset_telemetry_stopped(self):
+        self.latest_jpeg = None
+        self.telemetry["running"] = False
+        self.telemetry["alarm_active"] = False
+        self.telemetry["drowsy_counter"] = 0
+        self.telemetry["state"] = "Stopped"
+        self.telemetry["reason"] = ""
+        self.telemetry["confidence"] = 0.0
+        self.telemetry["ear"] = None
+        self.telemetry["cnn_prob"] = None
+        self.telemetry["fps"] = 0.0
+
     def stop(self):
         with self._lock:
             self.running = False
-            self.telemetry["running"] = False
-            self.telemetry["alarm_active"] = False
-            self.telemetry["state"] = "Stopped"
+            self._reset_telemetry_stopped()
             if self.detector is not None:
                 self.detector.alarm_manager.stop()
                 self.detector.drowsy_counter = 0
                 self.detector.alarm_active = False
         if self._thread is not None and self._thread.is_alive():
             self._thread.join(timeout=2.0)
+        with self._lock:
+            self._reset_telemetry_stopped()
+            if self.detector is not None:
+                self.detector.alarm_manager.stop()
+                self.detector.drowsy_counter = 0
+                self.detector.alarm_active = False
         if self.cap is not None:
             self.cap.release()
             self.cap = None
 
-    def recalibrate(self):
+    def close(self):
+        self.stop()
         if self.detector is not None:
-            self.detector.reset_calibration()
+            self.detector.close()
+            self.detector = None
 
     def set_threshold(self, threshold: int):
         self.alarm_threshold = max(3, min(60, threshold))
@@ -131,7 +157,7 @@ class CameraSessionManager:
                     fps_tracker.pop(0)
                 avg_fps = sum(fps_tracker) / len(fps_tracker)
 
-                state, reason, conf, face_box, ear, pitch, cnn_prob, eye_contours = self.detector.process_frame(frame)
+                state, reason, conf, face_box, ear, cnn_prob, eye_contours = self.detector.process_frame(frame)
                 annotated = draw_detection_hud(
                     frame=frame,
                     face_box=face_box,
@@ -143,7 +169,6 @@ class CameraSessionManager:
                     alarm_active=self.detector.alarm_active,
                     fps=avg_fps,
                     ear=ear,
-                    pitch=pitch,
                     cnn_drowsy_prob=cnn_prob,
                     eye_contours=eye_contours,
                     backend_name=self.detector.backend_name,
@@ -151,6 +176,8 @@ class CameraSessionManager:
 
                 ok, encoded = cv2.imencode(".jpg", annotated, [cv2.IMWRITE_JPEG_QUALITY, 80])
                 with self._lock:
+                    if not self.running:
+                        break
                     if ok:
                         self.latest_jpeg = encoded.tobytes()
                     self.telemetry["total_frames"] += 1
@@ -165,7 +192,6 @@ class CameraSessionManager:
                         "reason": reason,
                         "confidence": float(conf),
                         "ear": float(ear) if ear is not None else None,
-                        "pitch": float(pitch) if pitch is not None else None,
                         "cnn_prob": float(cnn_prob) if cnn_prob is not None else None,
                         "fps": float(avg_fps),
                         "drowsy_counter": int(self.detector.drowsy_counter),
@@ -202,14 +228,8 @@ def stop_camera():
     return {"ok": True}
 
 
-@app.post("/recalibrate")
-def recalibrate():
-    session.recalibrate()
-    return {"ok": True}
-
-
 @app.post("/config")
-def update_config(threshold: int = Query(12, ge=3, le=60)):
+def update_config(threshold: int = Query(15, ge=3, le=60)):
     session.set_threshold(threshold)
     return {"ok": True, "alarm_threshold": session.alarm_threshold}
 
@@ -236,10 +256,10 @@ def video_feed():
 
 @app.on_event("shutdown")
 def on_shutdown():
-    session.stop()
+    session.close()
 
 
-def run_web_server(host: str = "127.0.0.1", port: int = 8000, video_source: int = 0, alarm_threshold: int = 12):
+def run_web_server(host: str = "127.0.0.1", port: int = 8000, video_source: int = 0, alarm_threshold: int = 15):
     session.video_source = int(video_source) if str(video_source).isdigit() else video_source
     session.set_threshold(alarm_threshold)
     print("\n" + "=" * 65)

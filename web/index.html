@@ -154,7 +154,7 @@
     <header>
       <div>
         <h1>Driver Drowsiness Detection System</h1>
-        <div class="subtitle">Real-time PyTorch / ONNX CNN + MediaPipe 3D Facial Landmarks</div>
+        <div class="subtitle">Real-time PyTorch / ONNX CNN + MediaPipe Eye Aspect Ratio</div>
       </div>
       <div id="statusBadge" class="badge">CAMERA STOPPED</div>
     </header>
@@ -171,12 +171,11 @@
         <div class="controls">
           <button id="btnStart" class="btn-start" onclick="startCamera()">Start Camera</button>
           <button id="btnStop" class="btn-stop" onclick="stopCamera()" disabled>Stop Camera</button>
-          <button id="btnCal" class="btn-sec" onclick="recalibrate()" disabled>Recalibrate Baseline</button>
         </div>
 
         <div class="slider-row">
-          <span>Alarm Threshold: <strong id="threshLabel" style="color:#f3f4f6">12</strong> frames</span>
-          <input id="threshSlider" type="range" min="5" max="30" value="12" oninput="updateThreshold(this.value)" />
+          <span>Alarm Threshold: <strong id="threshLabel" style="color:#f3f4f6">15</strong> frames</span>
+          <input id="threshSlider" type="range" min="5" max="30" value="15" oninput="updateThreshold(this.value)" />
         </div>
       </div>
 
@@ -188,12 +187,12 @@
             <div id="mEar" class="metric-val">--</div>
           </div>
           <div class="metric">
-            <div class="metric-label">Head Pitch</div>
-            <div id="mPitch" class="metric-val">--</div>
+            <div class="metric-label">CNN Drowsy Prob</div>
+            <div id="mCnn" class="metric-val">--</div>
           </div>
           <div class="metric">
-            <div class="metric-label">ONNX CNN Drowsy</div>
-            <div id="mCnn" class="metric-val">--</div>
+            <div class="metric-label">Alarm Status</div>
+            <div id="mAlarm" class="metric-val">--</div>
           </div>
           <div class="metric">
             <div class="metric-label">Stream FPS</div>
@@ -209,7 +208,7 @@
         <div class="progress-wrap">
           <div class="progress-header">
             <span>Consecutive Drowsy Frames</span>
-            <span id="mCounter">0 / 12</span>
+            <span id="mCounter">0 / 15</span>
           </div>
           <div class="progress-bar">
             <div id="mProgress" class="progress-fill"></div>
@@ -230,30 +229,29 @@
     const placeholder = document.getElementById("placeholder");
     const btnStart = document.getElementById("btnStart");
     const btnStop = document.getElementById("btnStop");
-    const btnCal = document.getElementById("btnCal");
 
     async function startCamera() {
       btnStart.disabled = true;
-      await fetch("/start", { method: "POST" });
+      const res = await fetch("/start", { method: "POST" });
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({}));
+        document.getElementById("mReason").textContent = err.error || "Failed to open camera";
+        btnStart.disabled = false;
+        return;
+      }
       videoFeed.src = "/video_feed?t=" + Date.now();
       videoFeed.style.display = "block";
       placeholder.style.display = "none";
       btnStop.disabled = false;
-      btnCal.disabled = false;
     }
 
     async function stopCamera() {
       btnStop.disabled = true;
-      btnCal.disabled = true;
       await fetch("/stop", { method: "POST" });
       videoFeed.src = "";
       videoFeed.style.display = "none";
       placeholder.style.display = "block";
       btnStart.disabled = false;
-    }
-
-    async function recalibrate() {
-      await fetch("/recalibrate", { method: "POST" });
     }
 
     async function updateThreshold(val) {
@@ -272,7 +270,6 @@
           badge.className = "badge";
           btnStart.disabled = false;
           btnStop.disabled = true;
-          btnCal.disabled = true;
         } else if (d.alarm_active) {
           badge.textContent = `!!! DROWSY (${d.reason || "ALERT"}) !!!`;
           badge.className = "badge danger";
@@ -288,8 +285,10 @@
         }
 
         document.getElementById("mEar").textContent = d.ear !== null ? d.ear.toFixed(2) : "--";
-        document.getElementById("mPitch").textContent = d.pitch !== null ? `${d.pitch >= 0 ? "+" : ""}${d.pitch.toFixed(1)}°` : "--";
         document.getElementById("mCnn").textContent = d.cnn_prob !== null ? `${Math.round(d.cnn_prob * 100)}%` : "--";
+        const alarmEl = document.getElementById("mAlarm");
+        alarmEl.textContent = d.running ? (d.alarm_active ? "ACTIVE" : "OFF") : "--";
+        alarmEl.style.color = d.alarm_active ? "var(--red)" : (d.running ? "var(--green)" : "var(--text)");
         document.getElementById("mFps").textContent = d.running ? d.fps.toFixed(1) : "--";
         document.getElementById("mReason").textContent = d.running ? (d.reason || (d.state === "Alert" ? "Eyes Open & Attentive" : d.state)) : "Camera stopped";
 

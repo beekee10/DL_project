@@ -14,7 +14,7 @@ Usage Examples:
   # 4. Evaluate trained model on unseen test set:
   python main.py --mode evaluate
 
-  # 5. Export ONNX, generate Grad-CAM heatmaps, & run speed benchmarks:
+  # 5. Export ONNX & run speed benchmarks:
   python main.py --mode advanced
 
   # 6. Real-time webcam detection (uses ONNX + OpenCV DNN):
@@ -43,7 +43,7 @@ from src.dataset import process_and_split_dataset
 from src.train import run_training
 from src.evaluate import evaluate_model
 from src.inference import DrowsinessDetector
-from src.advanced import export_to_onnx, visualize_gradcam, benchmark_inference
+from src.advanced import export_to_onnx, benchmark_inference
 from web_app import run_web_server
 
 
@@ -127,9 +127,8 @@ def main():
         evaluate_model()
 
     if args.mode in ["advanced", "all"]:
-        print("\n>>> Phase 4: Exporting ONNX, Generating Grad-CAM, & Benchmarking...")
+        print("\n>>> Phase 4: Exporting ONNX & Benchmarking...")
         export_to_onnx()
-        visualize_gradcam()
         benchmark_inference()
 
     if args.mode == "webcam":

@@ -1,14 +1,13 @@
 """
-utils.py - Preprocessing, Real-Time HUD Overlay, and Asynchronous Audio Alarm.
+utils.py - Preprocessing, EAR Calculation, HUD Overlay, and Audio Alarm.
 
 Provides:
 1. `preprocess_roi`: Formats an OpenCV face crop into a (1, 1, 80, 80) PyTorch
-   tensor matching the exact training normalization (Grayscale -> 80x80 -> [-1, 1]).
+   tensor matching the training normalization (Grayscale -> 80x80 -> [-1, 1]).
 2. `compute_eye_aspect_ratio`: Computes geometric Eye Aspect Ratio (EAR) from 6 eye landmarks.
-3. `compute_mouth_aspect_ratio`: Computes geometric Mouth Aspect Ratio (MAR) from mouth landmarks.
-4. `draw_detection_hud`: Draws face bounding box, eye contours, EAR, Head Pitch, CNN %,
-   temporal debounce counter, FPS telemetry, and flashing drowsiness alert banner.
-5. `AlarmManager`: Non-blocking threaded audio alert player.
+3. `draw_detection_hud`: Draws face bounding box, eye contours, EAR, CNN Drowsy %,
+   temporal debounce counter, FPS telemetry, and drowsiness alert banner.
+4. `AlarmManager`: Non-blocking threaded audio alert player.
 
 Author: Driver Drowsiness Detection System
 """
@@ -35,7 +34,7 @@ except ImportError:
 def preprocess_roi(
     roi: np.ndarray,
     target_size: Tuple[int, int] = (80, 80),
-    device: str = "cpu"
+    device: str = "cpu",
 ) -> torch.Tensor:
     """
     Converts an OpenCV BGR or grayscale face crop into a normalized tensor
@@ -53,32 +52,19 @@ def preprocess_roi(
 
 
 # =====================================================================
-# Geometric Ocular & Mouth Aspect Ratios
+# Geometric Eye Aspect Ratio (EAR)
 # =====================================================================
 def compute_eye_aspect_ratio(eye_points: np.ndarray) -> float:
     """
     Computes Eye Aspect Ratio (EAR) from 6 ordered (x, y) eye contour points:
       EAR = (||p2 - p6|| + ||p3 - p5||) / (2 * ||p1 - p4||)
-    Open eye: ~0.25 - 0.38 | Closed eye: < 0.20
     """
     if eye_points is None or len(eye_points) != 6:
-        return 0.30
+        return 0.0
     v1 = np.linalg.norm(eye_points[1] - eye_points[5])
     v2 = np.linalg.norm(eye_points[2] - eye_points[4])
     horiz = np.linalg.norm(eye_points[0] - eye_points[3])
     return float((v1 + v2) / (2.0 * max(horiz, 1e-6)))
-
-
-def compute_mouth_aspect_ratio(mouth_points: np.ndarray) -> float:
-    """
-    Computes Mouth Aspect Ratio (MAR) from 4 ordered points [left, right, top, bottom].
-    Normal mouth: ~0.05 - 0.25 | Yawning: > 0.55
-    """
-    if mouth_points is None or len(mouth_points) != 4:
-        return 0.10
-    vert = np.linalg.norm(mouth_points[2] - mouth_points[3])
-    horiz = np.linalg.norm(mouth_points[0] - mouth_points[1])
-    return float(vert / max(horiz, 1e-6))
 
 
 # =====================================================================
@@ -95,16 +81,15 @@ def draw_detection_hud(
     alarm_active: bool,
     fps: float,
     ear: Optional[float] = None,
-    pitch: Optional[float] = None,
     cnn_drowsy_prob: Optional[float] = None,
     eye_contours: Optional[List[np.ndarray]] = None,
-    backend_name: str = "Hybrid"
+    backend_name: str = "ONNX",
 ) -> np.ndarray:
     """
     Draws clean, high-contrast telemetry overlays on the webcam frame:
     - Green: Alert
-    - Yellow/Amber: Drowsy frames accumulating (1 <= n < threshold)
-    - Red: Persistent drowsiness (n >= threshold) + warning banner
+    - Yellow/Amber: Drowsy frames accumulating
+    - Red: Persistent drowsiness (alarm active) + warning banner
     """
     h, w, _ = frame.shape
     overlay = frame.copy()
@@ -119,7 +104,7 @@ def draw_detection_hud(
         theme_color = (0, 220, 50)      # Green
         status_label = "ALERT"
     else:
-        theme_color = (200, 200, 200)
+        theme_color = (200, 200, 200)   # Neutral gray (No Face Detected)
         status_label = state.upper()
 
     # 1. Eye landmark contours
@@ -138,22 +123,19 @@ def draw_detection_hud(
         cv2.line(frame, (fx + fw, fy), (fx + fw - c_len, fy), theme_color, 4)
         cv2.line(frame, (fx + fw, fy), (fx + fw, fy + c_len), theme_color, 4)
 
-        box_text = f"{state} ({confidence * 100:.0f}%)"
-        if reason and state == "Drowsy":
-            box_text = f"{reason} ({confidence * 100:.0f}%)"
+        box_text = f"{reason} ({confidence * 100:.0f}%)" if (reason and state == "Drowsy") else f"{state} ({confidence * 100:.0f}%)"
         cv2.putText(
             frame, box_text, (fx, max(fy - 10, 100)),
-            cv2.FONT_HERSHEY_SIMPLEX, 0.58, theme_color, 2
+            cv2.FONT_HERSHEY_SIMPLEX, 0.58, theme_color, 2,
         )
 
     # 3. Semi-Transparent Top Dashboard Bar
     cv2.rectangle(overlay, (0, 0), (w, 88), (18, 18, 18), -1)
     cv2.addWeighted(overlay, 0.78, frame, 0.22, 0, frame)
 
-    # Status text & reason
     cv2.putText(frame, "STATUS:", (14, 28), cv2.FONT_HERSHEY_DUPLEX, 0.52, (200, 200, 200), 1)
     status_full = f"{status_label}" + (f" [{reason}]" if reason and state == "Drowsy" else "")
-    cv2.putText(frame, status_full, (92, 28), cv2.FONT_HERSHEY_DUPLEX, 0.65, theme_color, 2)
+    cv2.putText(frame, status_full, (92, 28), cv2.FONT_HERSHEY_DUPLEX, 0.62, theme_color, 2)
 
     # Debounce Progress Bar
     deb_x, deb_y, deb_w, deb_h = 14, 46, 180, 13
@@ -164,20 +146,19 @@ def draw_detection_hud(
     cv2.rectangle(frame, (deb_x + 1, deb_y + 1), (deb_x + fill_w, deb_y + deb_h - 1), bar_color, -1)
     cv2.putText(
         frame, f"DROWSY FRAMES: {drowsy_counter}/{alarm_threshold}",
-        (deb_x, deb_y + 29), cv2.FONT_HERSHEY_SIMPLEX, 0.40, (220, 220, 220), 1
+        (deb_x, deb_y + 29), cv2.FONT_HERSHEY_SIMPLEX, 0.40, (220, 220, 220), 1,
     )
 
-    # Live Telemetry (EAR, Pitch, CNN)
+    # Live Telemetry (EAR & CNN)
     ear_txt = f"EAR: {ear:.2f}" if ear is not None else "EAR: --"
-    pitch_txt = f"Pitch: {pitch:+.1f} deg" if pitch is not None else "Pitch: --"
     cnn_txt = f"CNN Drowsy: {cnn_drowsy_prob * 100:.0f}%" if cnn_drowsy_prob is not None else "CNN: --"
-    cv2.putText(frame, f"{ear_txt}  |  {pitch_txt}  |  {cnn_txt}", (215, 57), cv2.FONT_HERSHEY_SIMPLEX, 0.44, (220, 230, 240), 1)
+    cv2.putText(frame, f"{ear_txt}  |  {cnn_txt}", (215, 57), cv2.FONT_HERSHEY_SIMPLEX, 0.46, (220, 230, 240), 1)
 
     # FPS & Controls (Top Right)
     cv2.putText(frame, f"FPS: {fps:.1f}", (w - 110, 28), cv2.FONT_HERSHEY_DUPLEX, 0.56, (0, 255, 255), 1)
-    cv2.putText(frame, f"{backend_name} | [C] Recalibrate [Q] Quit", (w - 255, 76), cv2.FONT_HERSHEY_SIMPLEX, 0.38, (180, 180, 180), 1)
+    cv2.putText(frame, f"{backend_name} | [Q] Quit", (w - 180, 76), cv2.FONT_HERSHEY_SIMPLEX, 0.38, (180, 180, 180), 1)
 
-    # 4. Bottom Flashing Alarm Warning Banner
+    # 4. Bottom Alarm Warning Banner
     if alarm_active:
         banner_h = 56
         sub_overlay = frame.copy()
@@ -189,9 +170,9 @@ def draw_detection_hud(
             warn_msg,
             (max(15, w // 2 - 285), h - 20),
             cv2.FONT_HERSHEY_DUPLEX,
-            0.65,
+            0.62,
             (255, 255, 255),
-            2
+            2,
         )
 
     return frame
@@ -202,8 +183,8 @@ def draw_detection_hud(
 # =====================================================================
 class AlarmManager:
     """
-    Plays non-blocking audio alerts ONLY while drowsiness is active,
-    and stops playback immediately when the driver becomes Alert.
+    Plays non-blocking audio alerts only while drowsiness is active,
+    and stops playback immediately when drowsiness clears or the app exits.
     """
 
     def __init__(self, wav_path: str = "outputs/alert.wav", beep_freq: int = 2000, beep_dur_ms: int = 300):
@@ -215,7 +196,7 @@ class AlarmManager:
         self._lock = threading.Lock()
 
     def _fallback_beep_loop(self):
-        """Loop short beeps on non-Windows platforms until stop() is called."""
+        """Loops terminal bell on non-Windows platforms until stop() is called."""
         try:
             while not self._stop_event.is_set():
                 print("\a", end="", flush=True)
@@ -251,7 +232,7 @@ class AlarmManager:
                 threading.Thread(target=self._fallback_beep_loop, daemon=True).start()
 
     def stop(self):
-        """Stops the alarm sound immediately when drowsiness clears or app exits."""
+        """Stops the alarm sound immediately."""
         with self._lock:
             if not self.is_playing:
                 return

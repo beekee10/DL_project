@@ -92,7 +92,7 @@ def get_transforms(img_size: Tuple[int, int] = IMAGE_SIZE):
     """
     Returns transforms for Training and Validation/Testing.
 
-    RandomAffine simulates real-world Haar Cascade bounding box wobble
+    RandomAffine simulates real-world face bounding box jitter
     (slight shift, zoom, and head tilt), while ColorJitter improves robustness
     across bright and dim webcam lighting.
     """
@@ -135,8 +135,9 @@ def _split_chronological_blocks(
       - First 70% of frames -> train
       - Next  15% of frames -> val
       - Final 15% of frames -> test
-    This includes all 28 subjects in training while avoiding adjacent-frame
-    leakage between train, validation, and test splits.
+    Note: This reduces random adjacent-frame leakage across sequential video
+    frames, but because all 28 subject clips appear across train/val/test, it
+    does not provide subject-independent evaluation.
     """
     splits: Dict[str, Dict[str, List[str]]] = {
         "train": {"alert": [], "drowsy": []},

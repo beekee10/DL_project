@@ -55,7 +55,7 @@ class DrowsinessCNN(nn.Module):
         self.bn2 = nn.BatchNorm2d(num_features=32)
         self.pool2 = nn.MaxPool2d(kernel_size=2, stride=2)
 
-        # --- Block 3: High-level semantic cues (drooping eyes, yawning, alert gaze) ---
+        # --- Block 3: High-level semantic cues (eye closure, facial fatigue, alert gaze) ---
         # Input: (B, 32, 20, 20) -> Conv -> Pool -> (B, 64, 10, 10)
         self.conv3 = nn.Conv2d(in_channels=32, out_channels=64, kernel_size=3, stride=1, padding=1)
         self.bn3 = nn.BatchNorm2d(num_features=64)
