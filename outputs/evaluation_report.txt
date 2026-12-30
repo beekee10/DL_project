@@ -1,19 +1,19 @@
 DRIVER DROWSINESS DETECTION SYSTEM - MODEL EVALUATION REPORT
 =================================================================
-Accuracy:         97.58%
-Alert Precision:  97.76%
-Alert Recall:     97.03%
-Drowsy Precision: 97.43%
-Drowsy Recall:    98.06% (Safety Critical)
-Macro F1-Score:   0.9757
+Accuracy:         51.95%
+Alert Precision:  58.57%
+Alert Recall:     17.08%
+Drowsy Precision: 50.81%
+Drowsy Recall:    87.64% (Safety Critical)
+Macro F1-Score:   0.4538
 
 Classification Report:
               precision    recall  f1-score   support
 
-       Alert     0.9776    0.9703    0.9739      1481
-      Drowsy     0.9743    0.9806    0.9775      1702
+       Alert     0.5857    0.1708    0.2644      1581
+      Drowsy     0.5081    0.8764    0.6432      1545
 
-    accuracy                         0.9758      3183
-   macro avg     0.9759    0.9755    0.9757      3183
-weighted avg     0.9758    0.9758    0.9758      3183
+    accuracy                         0.5195      3126
+   macro avg     0.5469    0.5236    0.4538      3126
+weighted avg     0.5473    0.5195    0.4517      3126
 

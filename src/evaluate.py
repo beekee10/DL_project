@@ -76,7 +76,7 @@ class ModelEvaluator:
         test_paths = self.test_loader.dataset.image_paths
         sample_offset = 0
 
-        with torch.no_grad():
+        with torch.inference_mode():
             for images, labels in self.test_loader:
                 images = images.to(self.device)
                 outputs = self.model(images)
@@ -131,8 +131,8 @@ class ModelEvaluator:
         print(f"  - Macro F1-Score: {metrics['f1_macro']:.4f}\n")
         print("Confusion Matrix Breakdown:")
         print(f"  - True Negatives  (Alert correctly detected):  {tn}")
-        print(f"  - False Positives (Alert mistaken as Drowsy):   {fp}")
-        print(f"  - False Negatives (Drowsy missed as Alert):    {fn}  <-- CRITICAL TO MINIMIZE")
+        print(f"  - False Positives (Alert flagged as Drowsy):   {fp}  (False alarm annoyance)")
+        print(f"  - False Negatives (Drowsy missed as Alert):    {fn}  (Safety-critical failure mode)")
         print(f"  - True Positives  (Drowsy correctly detected): {tp}\n")
         print("Scikit-Learn Classification Report:")
         print(metrics["classification_report"])

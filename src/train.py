@@ -1,15 +1,15 @@
 """
-train.py - Complete PyTorch Training Pipeline for Driver Drowsiness Detection.
+train.py - PyTorch Training and Validation Pipeline for DrowsinessCNN.
 
-This module implements:
-1. Model initialization and device placement (CPU or GPU).
-2. Loss function (`nn.CrossEntropyLoss`) and Optimizer (`optim.Adam`).
-3. Training loop with forward propagation, backpropagation, and weight update.
-4. Validation loop with `torch.no_grad()` for unbiased generalization tracking.
-5. Model checkpointing (`models/best_model.pth`) and CSV logging (`outputs/training_log.csv`).
-6. Visualization of training/validation loss & accuracy (`outputs/training_curves.png`).
-
-Author: Driver Drowsiness Detection System
+Demonstrates the standard PyTorch supervised learning workflow:
+1. Load mini-batches from DataLoader.
+2. Forward pass raw logits through DrowsinessCNN.
+3. Compute CrossEntropyLoss (internally applies LogSoftmax + NLLLoss).
+4. Reset previous gradients with optimizer.zero_grad().
+5. Run backpropagation with loss.backward().
+6. Update weights with optimizer.step().
+7. Evaluate generalization on the separate validation split with torch.inference_mode().
+8. Save the lowest-validation-loss checkpoint to `models/best_model.pth`.
 """
 
 import csv
@@ -30,7 +30,7 @@ from src.model import DrowsinessCNN
 
 
 class Trainer:
-    """Manages training, validation, checkpointing, and metric plotting."""
+    """Manages model training, validation, checkpoint saving, and curve plotting."""
 
     def __init__(
         self,
@@ -38,7 +38,6 @@ class Trainer:
         train_loader: torch.utils.data.DataLoader,
         val_loader: torch.utils.data.DataLoader,
         learning_rate: float = 0.001,
-        weight_decay: float = 1e-4,
         device: str = None,
     ):
         self.device = torch.device(device if device else ("cuda" if torch.cuda.is_available() else "cpu"))
@@ -46,9 +45,9 @@ class Trainer:
         self.train_loader = train_loader
         self.val_loader = val_loader
 
+        # CrossEntropyLoss expects raw unnormalized logits of shape (B, 2)
         self.criterion = nn.CrossEntropyLoss()
-        self.optimizer = optim.Adam(self.model.parameters(), lr=learning_rate, weight_decay=weight_decay)
-        self.scheduler = optim.lr_scheduler.ReduceLROnPlateau(self.optimizer, mode="min", factor=0.5, patience=2)
+        self.optimizer = optim.Adam(self.model.parameters(), lr=learning_rate)
 
         self.history: Dict[str, List[float]] = {
             "train_loss": [],
@@ -58,8 +57,8 @@ class Trainer:
         }
 
     def train_epoch(self) -> Tuple[float, float]:
-        """Executes one full training pass over `train_loader`."""
-        self.model.train()
+        """Runs one full training pass over `train_loader`."""
+        self.model.train()  # Enables Dropout and BatchNorm batch statistics
         running_loss = 0.0
         correct = 0
         total = 0
@@ -68,36 +67,41 @@ class Trainer:
             images = images.to(self.device)
             labels = labels.to(self.device)
 
+            # Clear gradients accumulated from previous batch
             self.optimizer.zero_grad()
-            outputs = self.model(images)
-            loss = self.criterion(outputs, labels)
+
+            # Forward propagation: images (B, 1, 80, 80) -> logits (B, 2)
+            logits = self.model(images)
+            loss = self.criterion(logits, labels)
+
+            # Backpropagation and parameter update
             loss.backward()
             self.optimizer.step()
 
             running_loss += loss.item() * images.size(0)
-            _, predicted = torch.max(outputs, dim=1)
+            _, predicted = torch.max(logits, dim=1)
             correct += (predicted == labels).sum().item()
             total += labels.size(0)
 
         return running_loss / total, (correct / total) * 100.0
 
     def validate_epoch(self) -> Tuple[float, float]:
-        """Executes one full evaluation pass over `val_loader` with no gradient tracking."""
-        self.model.eval()
+        """Evaluates the model on `val_loader` without updating weights."""
+        self.model.eval()  # Disables Dropout and uses running BatchNorm averages
         running_loss = 0.0
         correct = 0
         total = 0
 
-        with torch.no_grad():
+        with torch.inference_mode():
             for images, labels in self.val_loader:
                 images = images.to(self.device)
                 labels = labels.to(self.device)
 
-                outputs = self.model(images)
-                loss = self.criterion(outputs, labels)
+                logits = self.model(images)
+                loss = self.criterion(logits, labels)
 
                 running_loss += loss.item() * images.size(0)
-                _, predicted = torch.max(outputs, dim=1)
+                _, predicted = torch.max(logits, dim=1)
                 correct += (predicted == labels).sum().item()
                 total += labels.size(0)
 
@@ -109,7 +113,7 @@ class Trainer:
         save_path: str = "models/best_model.pth",
         log_csv_path: str = "outputs/training_log.csv",
     ) -> Dict[str, List[float]]:
-        """Runs the training loop and saves the lowest-validation-loss checkpoint."""
+        """Trains for `num_epochs` and saves the checkpoint with lowest validation loss."""
         os.makedirs(os.path.dirname(save_path), exist_ok=True)
         os.makedirs(os.path.dirname(log_csv_path), exist_ok=True)
 
@@ -117,7 +121,7 @@ class Trainer:
         start_time = time.time()
 
         print("\n" + "=" * 72)
-        print(f"Starting Training on Device: {self.device} | Epochs: {num_epochs}")
+        print(f"Starting PyTorch Training on Device: {self.device} | Epochs: {num_epochs}")
         print("=" * 72)
 
         with open(log_csv_path, "w", newline="") as csv_file:
@@ -128,7 +132,6 @@ class Trainer:
                 epoch_start = time.time()
                 train_loss, train_acc = self.train_epoch()
                 val_loss, val_acc = self.validate_epoch()
-                self.scheduler.step(val_loss)
 
                 self.history["train_loss"].append(train_loss)
                 self.history["val_loss"].append(val_loss)
@@ -136,18 +139,28 @@ class Trainer:
                 self.history["val_acc"].append(val_acc)
 
                 duration = time.time() - epoch_start
-                writer.writerow([epoch, f"{train_loss:.6f}", f"{train_acc:.2f}", f"{val_loss:.6f}", f"{val_acc:.2f}", f"{duration:.2f}"])
+                writer.writerow([
+                    epoch,
+                    f"{train_loss:.6f}",
+                    f"{train_acc:.2f}",
+                    f"{val_loss:.6f}",
+                    f"{val_acc:.2f}",
+                    f"{duration:.2f}",
+                ])
 
                 checkpoint_msg = ""
                 if val_loss < best_val_loss:
                     best_val_loss = val_loss
-                    torch.save({
-                        "epoch": epoch,
-                        "model_state_dict": self.model.state_dict(),
-                        "optimizer_state_dict": self.optimizer.state_dict(),
-                        "val_loss": val_loss,
-                        "val_acc": val_acc,
-                    }, save_path)
+                    torch.save(
+                        {
+                            "epoch": epoch,
+                            "model_state_dict": self.model.state_dict(),
+                            "optimizer_state_dict": self.optimizer.state_dict(),
+                            "val_loss": val_loss,
+                            "val_acc": val_acc,
+                        },
+                        save_path,
+                    )
                     checkpoint_msg = " [Saved Best Checkpoint]"
 
                 print(
@@ -165,7 +178,7 @@ class Trainer:
         return self.history
 
     def plot_history(self, save_path: str = "outputs/training_curves.png"):
-        """Plots and saves Training vs. Validation Loss and Accuracy curves."""
+        """Saves side-by-side Training vs. Validation Loss and Accuracy graphs."""
         os.makedirs(os.path.dirname(save_path), exist_ok=True)
         epochs = range(1, len(self.history["train_loss"]) + 1)
 
@@ -203,7 +216,7 @@ def run_training(
     model_save_path: str = "models/best_model.pth",
     plot_save_path: str = "outputs/training_curves.png",
 ):
-    """Entry point to run the full training workflow."""
+    """Loads DataLoaders, trains DrowsinessCNN, and plots history curves."""
     train_loader, val_loader, _, classes = create_dataloaders(
         processed_dir=processed_dir, batch_size=batch_size
     )
@@ -221,6 +234,6 @@ def run_training(
 
 if __name__ == "__main__":
     print("=" * 60)
-    print("Running Module 3: PyTorch Model Training Pipeline")
+    print("Running PyTorch Model Training Pipeline")
     print("=" * 60)
-    run_training(epochs=12, batch_size=64)
+    run_training(epochs=12, batch_size=64, learning_rate=0.001)

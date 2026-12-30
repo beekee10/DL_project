@@ -1,307 +1,261 @@
-# Real-Time Driver Drowsiness Detection System (Version 2)
+# Real-Time Driver Drowsiness Detection System (Version 3)
 
 [![Python](https://img.shields.io/badge/Python-3.10%2B-blue.svg)](https://www.python.org/)
 [![PyTorch](https://img.shields.io/badge/PyTorch-2.x-EE4C2C.svg)](https://pytorch.org/)
-[![OpenCV](https://img.shields.io/badge/OpenCV-DNN-5C3EE8.svg)](https://opencv.org/)
+[![OpenCV](https://img.shields.io/badge/OpenCV-Computer%20Vision-5C3EE8.svg)](https://opencv.org/)
 [![MediaPipe](https://img.shields.io/badge/MediaPipe-FaceLandmarker-0097A7.svg)](https://ai.google.dev/edge/mediapipe/solutions/vision/face_landmarker)
-[![ONNX](https://img.shields.io/badge/ONNX-Deployment-005CED.svg)](https://onnx.ai/)
-[![FastAPI](https://img.shields.io/badge/FastAPI-Dashboard-009688.svg)](https://fastapi.tiangolo.com/)
+[![FastAPI](https://img.shields.io/badge/FastAPI-Optional%20Dashboard-009688.svg)](https://fastapi.tiangolo.com/)
 [![License](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 
-A beginner-friendly, real-time Driver Drowsiness Detection System built with **Python**, **PyTorch**, **ONNX**, **MediaPipe**, **OpenCV**, and **FastAPI**. It combines two complementary cues—**Eye Aspect Ratio (EAR)** computed from MediaPipe facial landmarks and **CNN alert/drowsy classification** on cropped faces—to detect sustained drowsiness while filtering out normal blinking via a temporal debounce counter.
+An educational, beginner-friendly real-time Driver Drowsiness Detection System built with **Python**, **PyTorch**, **Torchvision**, **OpenCV**, **MediaPipe**, and an optional **FastAPI** web dashboard. It combines **Eye Aspect Ratio (EAR)** geometric eye-closure measurement with a lightweight custom **PyTorch CNN** using OR-based hybrid logic, a 15-frame temporal debounce counter to filter out normal blinking, and a non-blocking audio alarm.
+
+> **Disclaimer:** This is an educational prototype designed for learning and fresher AI/ML technical interviews—not a certified automotive safety system.
 
 ---
 
-## Table of Contents
-1. [Project Overview](#project-overview)
-2. [Simplified System Architecture](#simplified-system-architecture)
-3. [Technologies & Responsibilities](#technologies--responsibilities)
-4. [Dataset Information & Splitting Strategy](#dataset-information--splitting-strategy)
-5. [CNN Architecture](#cnn-architecture)
-6. [Training & Evaluation Pipeline](#training--evaluation-pipeline)
-7. [Real-Time Inference, EAR, & Hybrid Logic](#real-time-inference-ear--hybrid-logic)
-8. [Debounce Counter & Audio Alarm](#debounce-counter--audio-alarm)
-9. [FastAPI Web Dashboard](#fastapi-web-dashboard)
-10. [Folder Structure](#folder-structure)
-11. [Installation & Execution Instructions](#installation--execution-instructions)
-12. [Existing Model Evaluation & Latency Results](#existing-model-evaluation--latency-results)
-13. [Limitations](#limitations)
+## Documentation Guides
+
+- [Architecture Guide (`docs/ARCHITECTURE.md`)](docs/ARCHITECTURE.md) — Two-phase workflow (Offline Training vs. Real-Time Inference) and file communication map.
+- [Technology Guide (`docs/TECHNOLOGY_GUIDE.md`)](docs/TECHNOLOGY_GUIDE.md) — What each technology is, why it is used, how it works here, and interview Q&A.
+- [Code Walkthrough (`docs/CODE_WALKTHROUGH.md`)](docs/CODE_WALKTHROUGH.md) — File-by-file teaching guide covering PyTorch layers, loops, shapes, and safeguards.
+- [Interview Preparation (`docs/INTERVIEW_PREPARATION.md`)](docs/INTERVIEW_PREPARATION.md) — 74 fresher-level Q&A (conceptual + scenario-based) grounded strictly in Version 3.
 
 ---
 
-## Project Overview
+## Problem Statement
 
-Driver fatigue and microsleep are leading causes of severe road accidents. This project provides a clean, modular deep learning and computer vision pipeline suitable for learning and technical interviews:
-
-- **Two-Cue Real-Time Detection:** Uses **MediaPipe Face Landmarker** for face localization and **Eye Aspect Ratio (EAR)** measurement, paired with a custom **`DrowsinessCNN`** model classifying cropped face regions as **Alert (`0`)** or **Drowsy (`1`)**.
-- **Portable ONNX Deployment:** Trains in PyTorch, exports to a self-contained **3.22 MB** ONNX graph (`models/drowsiness_cnn.onnx`), and runs inference through **OpenCV DNN** on CPU (with PyTorch kept as a simple fallback).
-- **Blink-Resistant Alarm System:** Uses a temporal counter (`+1` per drowsy frame, `-4` per alert/no-face frame, default threshold `15`) and plays `outputs/alert.wav` on a non-blocking background thread.
-- **Browser Dashboard:** Includes an optional **FastAPI** web dashboard (`web_app.py`) streaming live MJPEG video and real-time telemetry.
+Driver fatigue and microsleep contribute heavily to road accidents. Detecting drowsiness from a single webcam feed requires:
+1. Locating the driver's face and eyelids reliably in each frame.
+2. Combining learned facial patterns (CNN) with direct geometric eye closure (EAR).
+3. Ignoring short natural blinks while triggering an audible warning when drowsiness persists, without blocking video processing.
 
 ---
 
-## Simplified System Architecture
+## Key Features
 
-```text
-Webcam Capture (OpenCV VideoCapture)
-      │
-      ▼
-OpenCV Frame Processing (BGR -> RGB)
-      │
-      ▼
-MediaPipe Face Landmarker (Face Box + Eye Landmarks)
-      │
-      ├── No Face Found ──► Status: "No Face Detected" (decay counter, stop alarm)
-      │
-      ▼ Face Detected
- ┌────────────────────────────────┬────────────────────────────────┐
- │ EAR Calculation                │ CNN Prediction                 │
- │ 6 landmarks per eye            │ Crop -> Grayscale -> 80x80     │
- │ (mean left & right EAR)        │ Normalize [-1,1] -> ONNX CNN   │
- └────────────────────────────────┴────────────────────────────────┘
-                                  │
-                                  ▼
-                    Hybrid OR Decision Logic
-            (eyes_closed = ear < 0.21) OR (cnn_prob >= 0.85)
-                                  │
-                                  ▼
-               Drowsiness Counter (+1 drowsy / -4 alert)
-                     (Default Alarm Threshold: 15)
-                                  │
-                                  ▼
-                 Background Audio Alarm (outputs/alert.wav)
-                                  │
-                                  ▼
-                OpenCV HUD & FastAPI Web Dashboard
+- **Single-Framework Deep Learning:** Pure PyTorch (`model.eval()` + `torch.inference_mode()`) for both training and real-time inference—loaded once at startup.
+- **Leakage-Controlled Clip-Group Splitting:** Splits Driver Drowsiness Dataset clips by prefix (`train`, `val`, `test`) with automated group-overlap checks.
+- **MediaPipe Face & Eye Landmarks:** Extracts single-face bounding box and 6-point left/right eye contours cleanly, returning `"No Face Detected"` when absent.
+- **Hybrid OR Decision Logic:** Flags drowsiness when `ear < 0.21` or `cnn_drowsy_prob >= 0.85` and displays exact trigger reasons (`"Eyes Closed"`, `"CNN Detection"`, `"Eyes Closed + CNN Detection"`, `"Alert"`, or `"No Face Detected"`).
+- **Blink-Resistant Debounce Counter & Non-Blocking Alarm:** Counts `+1` per drowsy frame (capped at threshold `15`) and `-4` per alert/no-face frame (clamped at `0`), triggering `outputs/alert.wav` (or beep fallback) on a background thread.
+- **Desktop OpenCV Window + Optional FastAPI Dashboard:** Run natively in OpenCV or view live MJPEG streaming and telemetry in a browser.
+
+---
+
+## Technology Stack
+
+| Technology | Responsibility |
+| :--- | :--- |
+| **Python** | Core programming language and CLI orchestration |
+| **PyTorch** | Custom `DrowsinessCNN` definition, training, evaluation, and inference |
+| **Torchvision** | Training data augmentations and tensor preprocessing transforms |
+| **OpenCV** | Webcam capture, ROI cropping/resizing, HUD drawing, and JPEG encoding |
+| **MediaPipe** | Single-driver face detection and facial landmark extraction (`FaceLandmarker`) |
+| **NumPy** | Vectorized EAR math, coordinate validation, and array operations |
+| **Scikit-learn** | Accuracy, precision, recall, F1-score, and confusion matrix computation |
+| **Matplotlib** | Loss/accuracy plots, confusion matrix heatmaps, and misclassified grids |
+| **FastAPI** | Lightweight optional web dashboard (`GET /`, `/video_feed`, `/status`, `POST /start`, `/stop`, `/config`) |
+| **Python threading** | Non-blocking audio alarm playback and dashboard camera capture loop |
+
+---
+
+## Complete Architecture
+
+### Phase 1: Offline Training & Evaluation
+
+```mermaid
+flowchart LR
+    A["Raw DDD Dataset<br/>41,793 face images"] --> B["Grayscale 80x80<br/>(sample_step=2 -> 20,897)"]
+    B --> C["Clip-Group Split<br/>20 Train | 4 Val | 4 Test clips"]
+    C --> D["DrowsinessCNN Training<br/>CrossEntropyLoss + Adam"]
+    D --> E["Save Lowest Val-Loss<br/>models/best_model.pth"]
+    E --> F["Test Set Evaluation<br/>Metrics, CM, Error Grid"]
+```
+
+### Phase 2: Real-Time Inference
+
+```mermaid
+flowchart TD
+    CAM["Webcam Capture (OpenCV)"] --> MP["MediaPipe Face Landmarker<br/>(num_faces=1, landmarks only)"]
+    MP -->|"No Face"| NF["No Face Detected<br/>Counter -= 4"]
+    MP -->|"Face Found"| EAR["Compute Mean 6-Point EAR<br/>(threshold < 0.21)"]
+    MP -->|"Face Found"| CNN["80x80 Grayscale Face Crop<br/>PyTorch CNN -> P(Drowsy) >= 0.85"]
+    EAR --> OR["Hybrid OR Logic<br/>eyes_closed OR cnn_drowsy"]
+    CNN --> OR
+    OR --> CNT["Debounce Counter<br/>+1 Drowsy (max 15) / -4 Alert (min 0)"]
+    NF --> ALM{"Counter >= 15?"}
+    CNT --> ALM
+    ALM -->|"Yes"| PLAY["Background Audio Alarm + Red HUD"]
+    ALM -->|"No"| IDLE["Stop Alarm + Green/Yellow HUD"]
 ```
 
 ---
 
-## Technologies & Responsibilities
+## Dataset Details & Leakage Prevention
 
-| Technology | Responsibility in This Project |
-| :--- | :--- |
-| **Python** | Core application runtime and orchestration |
-| **PyTorch** | Custom CNN definition (`DrowsinessCNN`), training loop, checkpointing, and inference fallback |
-| **Torchvision** | Data transforms (`Grayscale`, `Resize`, `RandomAffine`, `RandomHorizontalFlip`, `ColorJitter`, `Normalize`) and `ImageFolder` loaders |
-| **Custom CNN (`DrowsinessCNN`)** | Lightweight 3-block convolutional classifier for Alert vs. Drowsy faces |
-| **OpenCV (`opencv-python`)** | Webcam capture, ROI cropping/resizing, primary ONNX DNN inference, and HUD rendering |
-| **MediaPipe** | Face detection, face bounding box extraction, and facial landmarks for EAR calculation (`FaceLandmarker` with blendshapes and transformation matrices disabled) |
-| **ONNX** | Exporting trained PyTorch weights to a portable `drowsiness_cnn.onnx` graph |
-| **NumPy** | Image array normalization, tensor conversion, EAR vector math, and latency statistics |
-| **Scikit-learn** | Precision, Recall, F1-score, and Confusion Matrix evaluation |
-| **Matplotlib** | Plotting training/validation curves, confusion matrix heatmaps, and misclassified sample grids |
-| **FastAPI** | Serving the web UI, MJPEG `/video_feed`, JSON `/status` telemetry, and `/start`, `/stop`, `/config` endpoints |
-| **Multithreading** | Keeping camera capture/inference, FastAPI serving, and audio alarm playback responsive and non-blocking |
-
----
-
-## Dataset Information & Splitting Strategy
-
-- **Dataset:** Driver Drowsiness Dataset (DDD), containing **41,793** face images (`19,445` Alert / Non-Drowsy, `22,348` Drowsy) across 28 subject/clip prefixes (`227x227` RGB face crops).
-- **Source:** Public Hugging Face Parquet mirror (`akahana/Driver-Drowsiness-Dataset`) of the Kaggle DDD dataset, or an imported local Kaggle DDD folder via `--source`.
+- **Dataset:** Driver Drowsiness Dataset (DDD), containing **41,793** RGB `227x227` face images (`19,445` Alert, `22,348` Drowsy) across **28 clip prefixes** (`a`–`zc`, lowercase for Alert clips and uppercase for Drowsy clips; `f` and `t` contain Drowsy clips only).
+- **Source:** Public Hugging Face Parquet shards (`akahana/Driver-Drowsiness-Dataset`) via `--mode download-data`, or a manually downloaded local Kaggle DDD folder via `--source`.
 - **Preprocessing (`src/dataset.py`):**
-  - Images are converted to grayscale, resized to **`80x80`**, subsampled (`sample_step=2`, yielding `20,897` images total), and normalized to **`[-1, 1]`** (`mean=[0.5], std=[0.5]`).
-  - Training data uses `RandomAffine` (rotation ±15°, translation ±10%, scale 0.85–1.15, simulating small face bounding-box jitter), `RandomHorizontalFlip`, and `ColorJitter`. Validation and test splits remain unaugmented.
-- **Chronological Split & Leakage Note:** Because DDD frames come from continuous video clips, `src/dataset.py` groups images by subject/clip prefix, sorts numerically by frame index, and assigns contiguous **70% / 15% / 15%** temporal blocks (`14,601` train, `3,113` validation, `3,183` test).
-  - **Important Limitation:** Chronological block splitting reduces random adjacent-frame leakage between train and test, **but it does not provide subject-independent evaluation** (frames from different temporal portions of the same driver clip still appear across splits).
+  - Samples every 2nd frame (`sample_step=2` -> `20,897` images), converts to grayscale, and resizes to **`80x80`**.
+  - Normalizes pixel intensities from `[0, 255]` -> `[0.0, 1.0]` -> **`[-1.0, 1.0]`** (`mean=[0.5], std=[0.5]`), matching real-time inference preprocessing (`preprocess_roi` in `src/utils.py`).
+  - Training-only augmentations: `RandomHorizontalFlip(0.5)`, `RandomAffine(15°, translate=0.1, scale=0.85–1.15)`, and `ColorJitter(brightness=0.3, contrast=0.3)`. Validation and test splits remain unaugmented.
+- **Disjoint Clip-Group Splitting:**
+  - `src/dataset.py` normalizes clip prefixes (`a` and `A` -> `'a'`) so paired clips stay together and assigns each clip group exclusively to one split, verified by `check_no_group_overlap()`:
+
+| Split | Clip Groups (IDs) | Total Images (% of total) | Alert Images | Drowsy Images |
+| :--- | :--- | :---: | :---: | :---: |
+| **Train** | 20 (`a, c, f, g, h, i, j, m, n, o, p, q, r, t, u, v, w, x, y, za`) | 14,639 (70.1%) | 6,565 | 8,074 |
+| **Validation** | 4 (`b, e, s, zc`) | 3,132 (15.0%) | 1,577 | 1,555 |
+| **Test** | 4 (`d, k, l, zb`) | 3,126 (15.0%) | 1,581 | 1,545 |
+
+> **Important Note on Subject Independence:** Clip-prefix splitting guarantees zero overlap of recording prefixes across splits, eliminating intra-clip adjacent-frame leakage. However, because DDD does not distribute verified global driver identity labels across prefixes, clip-independent evaluation is **not guaranteed subject-independent evaluation**.
 
 ---
 
-## CNN Architecture
+## CNN Architecture (`DrowsinessCNN`)
 
-`DrowsinessCNN` (`src/model.py`, **843,106** parameters) maps a `1x80x80` grayscale face image to two output logits (**Class 0: Alert**, **Class 1: Drowsy**):
+Defined in `src/model.py` (**843,106** trainable parameters), classifying **Class 0 (`Alert`)** vs. **Class 1 (`Drowsy`)**:
 
-| Stage | Layers | Output Shape |
+| Layer | Configuration | Output Shape |
 | :--- | :--- | :--- |
 | **Input** | Grayscale normalized face crop (`[-1, 1]`) | `(B, 1, 80, 80)` |
-| **Block 1** | `Conv2d(1->16, 3x3, pad=1)` -> `BatchNorm2d(16)` -> `ReLU` -> `MaxPool2d(2x2)` | `(B, 16, 40, 40)` |
-| **Block 2** | `Conv2d(16->32, 3x3, pad=1)` -> `BatchNorm2d(32)` -> `ReLU` -> `MaxPool2d(2x2)` | `(B, 32, 20, 20)` |
-| **Block 3** | `Conv2d(32->64, 3x3, pad=1)` -> `BatchNorm2d(64)` -> `ReLU` -> `MaxPool2d(2x2)` | `(B, 64, 10, 10)` |
-| **Head** | `Flatten(6400)` -> `Linear(6400->128)` -> `ReLU` -> `Dropout(0.5)` -> `Linear(128->2)` | `(B, 2)` |
+| **Conv Block 1** | `Conv2d(1→16, k=3, pad=1)` → `BatchNorm2d(16)` → `ReLU` → `MaxPool2d(2×2)` | `(B, 16, 40, 40)` |
+| **Conv Block 2** | `Conv2d(16→32, k=3, pad=1)` → `BatchNorm2d(32)` → `ReLU` → `MaxPool2d(2×2)` | `(B, 32, 20, 20)` |
+| **Conv Block 3** | `Conv2d(32→64, k=3, pad=1)` → `BatchNorm2d(64)` → `ReLU` → `MaxPool2d(2×2)` | `(B, 64, 10, 10)` |
+| **Flatten** | Reshape `64 × 10 × 10` | `(B, 6400)` |
+| **Dense + Dropout** | `Linear(6400→128)` → `ReLU` → `Dropout(p=0.5)` | `(B, 128)` |
+| **Output Layer** | `Linear(128→2)` (raw logits for `CrossEntropyLoss`) | `(B, 2)` |
 
 ---
 
-## Training & Evaluation Pipeline
+## Training & Real-Time Detection Summary
 
-The training and evaluation pipeline (`src/train.py`, `src/evaluate.py`) operates independently of real-time inference:
-
-- **Loss & Optimizer:** `CrossEntropyLoss` + `Adam` optimizer (`lr=0.001` default).
-- **Checkpointing:** Saves `models/best_model.pth` whenever validation accuracy reaches a new best, and exports `outputs/training_curves.png` and `outputs/training_log.csv`.
-- **Evaluation:** Computes overall accuracy, per-class precision/recall/F1-score (`outputs/evaluation_report.txt`), confusion matrix (`outputs/confusion_matrix.png`), and most uncertain errors (`outputs/misclassified.png`) on the held-out test set.
-
----
-
-## Real-Time Inference, EAR, & Hybrid Logic
-
-### 1. ONNX Inference Flow (`src/inference.py`, `src/utils.py`, `src/advanced.py`)
-```text
-Detected Face ROI (from MediaPipe bounding box)
-      │
-      ▼
-Grayscale Conversion -> Resize to 80x80 -> Normalize to [-1, 1]
-      │
-      ▼
-OpenCV DNN ONNX Inference (models/drowsiness_cnn.onnx) [or PyTorch fallback]
-      │
-      ▼
-Softmax Probabilities -> Alert (0) / Drowsy (1) Confidence
-```
-Training (`src/dataset.py`) and inference (`preprocess_roi` in `src/utils.py`) use identical grayscale conversion, `80x80` resizing, `[0, 1]` scaling, and `(x - 0.5) / 0.5` normalization.
-
-### 2. EAR-Based Eye Closure Detection
-MediaPipe Face Landmarker (`models/face_landmarker.task`) runs with `output_face_blendshapes=False` and `output_facial_transformation_matrixes=False`. Six landmarks per eye are extracted to compute the Eye Aspect Ratio (`EAR`):
-
-$$\text{EAR} = \frac{\|p_2 - p_6\| + \|p_3 - p_5\|}{2 \|p_1 - p_4\|}$$
-
-The left and right EAR values are averaged. When eyes are open, vertical distances stay relatively large; when eyes close, the numerator drops toward zero.
-
-### 3. Hybrid OR Decision Logic
-Each frame with a detected face is evaluated using configurable starting thresholds (`ear_threshold = 0.21`, `cnn_threshold = 0.85`):
-
-```python
-eyes_closed = ear < ear_threshold
-cnn_drowsy = drowsy_probability >= cnn_threshold
-is_drowsy = eyes_closed or cnn_drowsy
-```
-
-- **Detection Reasons Reported:** `"Eyes Closed"`, `"CNN Detection"`, or `"Eyes Closed + CNN Detection"`.
-- **Missing Face Behavior:** When MediaPipe detects no face, the frame reports `"No Face Detected"`, stops accumulating drowsiness evidence, decrements the counter safely, and turns off the alarm if it falls below threshold.
-- **Note on Thresholds:** Default values (`ear_threshold=0.21`, `cnn_threshold=0.85`) are configurable starting values for testing—not universally validated constants across all cameras, lighting conditions, or drivers.
+- **Training Configuration (`src/train.py`):** `CrossEntropyLoss` (takes raw logits directly), `Adam` (`lr=0.001`), `batch_size=64`, `epochs=12`, saving `models/best_model.pth` on minimum validation loss (`outputs/training_curves.png` & `outputs/training_log.csv`). Supports CUDA if available, otherwise CPU.
+- **EAR Eye Closure (`src/utils.py`):** Computes geometric $\text{EAR} = (\|p_2 - p_6\| + \|p_3 - p_5\|) / (2 \|p_1 - p_4\|)$ averaged across both eyes (default `ear_threshold = 0.21`), with checks for `None`, wrong shape, non-finite coords, and division by zero.
+- **Hybrid Logic & Debounce Counter (`src/inference.py`):**
+  - `is_drowsy = (ear < 0.21) or (drowsy_prob >= 0.85)`
+  - Reports `"Eyes Closed"`, `"CNN Detection"`, `"Eyes Closed + CNN Detection"`, `"Alert"`, or `"No Face Detected"`.
+  - Counter updates: `+1` (capped at `15`) on Drowsy; `-4` (clamped at `0`) on Alert or No Face Detected.
+  - Timing is **frame-based** (~`0.5s` at `30 FPS`, ~`1.0s` at `15 FPS`).
+- **Audio Alarm (`AlarmManager`):** Uses `outputs/alert.wav` (`winsound` async/daemon thread fallback) so audio warnings never block video frames and stop immediately when below threshold or on exit.
 
 ---
 
-## Debounce Counter & Audio Alarm
+## Verified Evaluation Results (Version 3)
 
-To prevent natural blinks from causing false alarms:
-- **Drowsy frame:** `drowsy_counter = min(alarm_threshold, drowsy_counter + 1)`
-- **Alert or No Face frame:** `drowsy_counter = max(0, drowsy_counter - 4)`
-- **Alarm state:** Active whenever `drowsy_counter >= alarm_threshold` (consistent default: **`15`** across CLI, detector, backend, and web UI); stops immediately when the counter drops below `alarm_threshold`.
-- **FPS Dependence:** Because the threshold counts frames rather than wall-clock seconds, actual trigger delay depends on processed FPS (e.g., `15` frames is ~`0.5s` at `30 FPS`, or ~`1.0s` at `15 FPS`).
-- **Audio Threading:** `AlarmManager` (`src/utils.py`) manages a single daemon playback thread so audio warning (`outputs/alert.wav`, or Windows beep fallback) does not stall frame capture or inference, and cleans up on shutdown.
+After replacing within-clip splitting with disjoint clip-group splitting, `DrowsinessCNN` was retrained for 12 epochs on CPU (`1,082.4s`) and evaluated on the unseen-clip test set (`3,126` images across clips `d`, `k`, `l`, `zb`):
 
----
+### Training Behavior (`outputs/training_log.csv` & `outputs/training_curves.png`)
+- **Epoch 1 (Best Checkpoint Saved):** `Train Loss: 0.5887` (`68.52%`) | `Val Loss: 0.9715` (`48.24%`)
+- **Epoch 12:** `Train Loss: 0.1038` (`95.97%`) | `Val Loss: 5.0675` (`41.44%`)
 
-## FastAPI Web Dashboard
+### Held-Out Test Set Results (`3,126` static images: `1,581` Alert, `1,545` Drowsy)
 
-Launch `python main.py --mode web` and visit `http://127.0.0.1:8000`:
+| Metric | Result | Notes |
+| :--- | :---: | :--- |
+| **Overall Accuracy** | **51.95%** | Measured strictly on unseen clip prefixes (`d, k, l, zb`) |
+| **Alert Precision / Recall** | **58.57% / 17.08%** | `270` True Negatives, `1,311` False Positives |
+| **Drowsy Precision / Recall** | **50.81% / 87.64%** | `1,354` True Positives, `191` False Negatives |
+| **Macro F1-Score** | **0.4538** | — |
 
-- **Live View:** Real-time MJPEG stream (`/video_feed`) with MediaPipe face box, eye contours, and status HUD.
-- **Live Telemetry (`/status`):** Alert / Drowsy / No Face Detected badge, EAR value, CNN drowsy probability %, Stream FPS, drowsiness counter progress bar, alarm status (`ACTIVE` / `OFF`), and detection reason.
-- **Controls:** Start Camera (`/start`), Stop Camera (`/stop`), and configurable Alarm Threshold slider (`5–30`, default `15`, `/config`).
+> **What These Results Teach Us:**
+> 1. **Honest Generalization vs. Data Leakage:** With only 20 clip prefixes in training, `DrowsinessCNN` rapidly fits training clip appearance (`95.97%` train accuracy by Epoch 12) while generalizing poorly onto unseen subjects/lighting (`51.95%` test accuracy), underscoring why clip-group splitting is mandatory to uncover subject overfitting.
+> 2. **CNN vs. Full Real-Time System:** These metrics measure the **standalone `80×80` CNN classifier** on static test images at the `0.5` argmax decision boundary. In real-time detection, the CNN requires `>= 0.85` drowsy confidence (`cnn_threshold=0.85`) and works alongside **MediaPipe EAR (`< 0.21`)** and the **15-frame debounce counter**. Live end-to-end real-world driving accuracy was not evaluated on a labeled video benchmark.
 
 ---
 
 ## Folder Structure
 
 ```text
-DL/
+DL_project/
 ├── src/
-│   ├── download_dataset.py     # Download/import DDD dataset
-│   ├── dataset.py              # Chronological split, augmentation, & DataLoaders
-│   ├── model.py                # DrowsinessCNN (80x80 grayscale CNN)
-│   ├── train.py                # PyTorch training & checkpoint saving
-│   ├── evaluate.py             # Test metrics, confusion matrix, & error grid
-│   ├── inference.py            # MediaPipe EAR + ONNX/PyTorch hybrid detector
-│   ├── utils.py                # ROI preprocessing, EAR math, HUD, & AlarmManager
-│   └── advanced.py             # ONNX export, OpenCV DNN wrapper, & CPU benchmark
+│   ├── download_dataset.py     # Download DDD or import local Kaggle folder
+│   ├── dataset.py              # Preprocessing, clip-group split, overlap checks, DataLoaders
+│   ├── model.py                # DrowsinessCNN (80x80 grayscale -> 2 logits)
+│   ├── train.py                # Training/validation loops, checkpointing, curves
+│   ├── evaluate.py             # Test metrics, confusion matrix, misclassified grid
+│   ├── inference.py            # MediaPipe EAR + PyTorch CNN + debounce + webcam/sim
+│   └── utils.py                # preprocess_roi, EAR math, HUD, AlarmManager
 ├── models/
-│   ├── best_model.pth          # Trained PyTorch weights
-│   ├── drowsiness_cnn.onnx     # Exported ONNX model (~3.22 MB)
-│   └── face_landmarker.task    # MediaPipe Face Landmarker bundle
+│   ├── best_model.pth          # Saved PyTorch model checkpoint (Epoch 1 best val_loss)
+│   └── face_landmarker.task    # MediaPipe Face Landmarker model bundle
 ├── outputs/
-│   ├── alert.wav               # Audio alarm asset
-│   ├── training_curves.png     # Loss & accuracy plots
+│   ├── alert.wav               # Audio alarm sound
+│   ├── training_curves.png     # Version 3 train/val loss & accuracy plots
 │   ├── training_log.csv        # Per-epoch training metrics
-│   ├── confusion_matrix.png    # Held-out test confusion matrix
-│   ├── misclassified.png       # Grid of highest-confidence test mistakes
-│   └── evaluation_report.txt   # Saved precision, recall, F1 summary
+│   ├── confusion_matrix.png    # Version 3 test confusion matrix heatmap
+│   ├── misclassified.png       # Grid of top misclassified test samples
+│   └── evaluation_report.txt   # Saved test classification report
 ├── web/
-│   └── index.html              # FastAPI dashboard frontend
+│   └── index.html              # Optional FastAPI browser UI
+├── docs/
+│   ├── ARCHITECTURE.md
+│   ├── TECHNOLOGY_GUIDE.md
+│   ├── CODE_WALKTHROUGH.md
+│   └── INTERVIEW_PREPARATION.md
 ├── notebooks/
 │   └── driver_drowsiness_exploration.ipynb
-├── main.py                     # Unified CLI runner
-├── web_app.py                  # FastAPI streaming backend
+├── main.py                     # CLI entry point
+├── web_app.py                  # Optional FastAPI dashboard server
 ├── requirements.txt
+├── .gitignore
 ├── LICENSE
 └── README.md
 ```
 
 ---
 
-## Installation & Execution Instructions
+## Installation & Execution Commands
 
 ### 1. Install Dependencies
 ```powershell
 pip install -r requirements.txt
 ```
 
-### 2. Run Real-Time Webcam Detection (Pre-Trained Models Included)
+### 2. Run Real-Time Webcam Detection (OpenCV Window)
 ```powershell
 python main.py --mode webcam
 ```
 Optional flags:
-- `--alarm-threshold 15` (consecutive drowsy frames before triggering the alarm)
-- `--video-source 0` (webcam index or path to a video file)
-- `--save-video outputs/demo.avi` (record annotated video)
-- Press **`q`** or **`ESC`** to exit.
+```powershell
+python main.py --mode webcam --alarm-threshold 15 --ear-threshold 0.21 --cnn-threshold 0.85
+python main.py --mode webcam --video-source 0 --save-video outputs/demo.avi
+```
+Press **`q`** or **`ESC`** to quit.
 
-### 3. Run the FastAPI Web Dashboard
+### 3. Run the Optional FastAPI Web Dashboard
 ```powershell
 python main.py --mode web
 ```
-Then open `http://127.0.0.1:8000` in your browser and click **Start Camera**.
+Open `http://127.0.0.1:8000` in your browser and click **Start Camera**.
 
-### 4. Headless Logic Simulation (No Webcam Required)
+### 4. Run Headless Verification Simulation (No Camera Needed)
 ```powershell
 python main.py --mode simulation
 ```
 
-### 5. Full Training, Evaluation, & Export Pipeline (Optional)
+### 5. Reproduce Dataset Preparation, Training, & Evaluation
 ```powershell
-# 1. Download/extract DDD (or use --source path/to/DDD for local files)
+# Download DDD from Hugging Face mirror (or use --source path/to/DDD for local folder)
 python main.py --mode download-data
 
-# 2. Preprocess into 80x80 grayscale chronological splits
+# Preprocess 80x80 grayscale & split cleanly by clip prefix
 python main.py --mode prep-data
 
-# 3. Train DrowsinessCNN
+# Train PyTorch DrowsinessCNN (12 epochs, batch size 64, Adam lr=0.001)
 python main.py --mode train --epochs 12 --batch-size 64 --lr 0.001
 
-# 4. Evaluate on held-out test split
+# Evaluate models/best_model.pth on the unseen-clip test set
 python main.py --mode evaluate
-
-# 5. Export ONNX model & benchmark PyTorch vs OpenCV DNN CPU speed
-python main.py --mode advanced
 ```
-
----
-
-## Existing Model Evaluation & Latency Results
-
-> **Important Distinction:** The metrics below evaluate the standalone **`DrowsinessCNN` classifier** on static `80x80` cropped images from the DDD held-out test split (`outputs/evaluation_report.txt`) and single-image CNN forward latency (`src/advanced.py`). They do **not** measure end-to-end real-world performance of the full real-time pipeline (MediaPipe landmarking + EAR threshold + CNN + temporal debounce) under live driving conditions.
-
-### Held-Out DDD Test Set (`3,183` static images: `1,481` Alert, `1,702` Drowsy)
-
-| Metric | Value | Details |
-| :--- | :---: | :--- |
-| **Overall Accuracy** | **97.58%** | `3,106 / 3,183` correct predictions |
-| **Alert Precision / Recall** | **97.76% / 97.03%** | `1,437` True Negatives, `44` False Positives |
-| **Drowsy Precision / Recall** | **97.43% / 98.06%** | `1,669` True Positives, `33` False Negatives |
-| **Macro F1-Score** | **0.9757** | Balanced score across both classes |
-
-### Single-Frame CNN CPU Benchmark (`1x80x80` input, batch size `1`, `200` runs)
-
-| Runtime Engine | Mean Latency | P50 Latency | P95 Latency | Throughput |
-| :--- | :---: | :---: | :---: | :---: |
-| **PyTorch CPU** | 4.23 ms | 3.08 ms | 8.98 ms | 236.3 FPS |
-| **OpenCV DNN (ONNX)** | 0.80 ms | 0.71 ms | 1.19 ms | 1,256.1 FPS |
 
 ---
 
 ## Limitations
 
-- **Not Subject-Independent:** DDD splits are chronological blocks within subject clips, so accuracy on completely unseen individuals and lighting environments can differ from test-set accuracy.
-- **FPS-Dependent Timing:** Frame-based debounce counting (`alarm_threshold=15`) changes duration in seconds if hardware FPS varies.
-- **Lighting & Occlusions:** Low-light conditions, harsh glare, sunglasses, or extreme face angles can degrade MediaPipe landmark detection or CNN face classification.
-- **Untuned Default Thresholds:** `ear_threshold=0.21` and `cnn_threshold=0.85` are starting defaults and may require adjustment for individual drivers or cameras.
+- **Unseen Driver Generalization:** Training on 20 clip prefixes limits CNN generalization across new faces, eyeglasses, and camera lighting (as reflected in the `51.95%` unseen-clip CNN test accuracy).
+- **Not Guaranteed Subject-Independent:** DDD lacks global person IDs, so clip-prefix grouping prevents intra-clip leakage without proving all prefixes belong to distinct people.
+- **FPS-Dependent Debounce Timing:** Frame counting (`15` frames) triggers faster on 30 FPS hardware (~`0.5s`) than slower CPU frame rates (~`1.0s` at 15 FPS).
+- **Occlusions & Dark Lighting:** Sunglasses, glare, near-dark cabins, or extreme head turns degrade MediaPipe eye landmarks and grayscale CNN crops.
+- **Missing Face Reset Trade-off:** `"No Face Detected"` safely stops accumulating false alarms when a driver looks away or steps out, rather than guessing drowsiness when face tracking is lost.
+- **Uncalibrated Default Thresholds:** `ear_threshold=0.21` and `cnn_threshold=0.85` are starting defaults rather than personalized thresholds for every driver.

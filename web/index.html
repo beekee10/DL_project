@@ -154,7 +154,7 @@
     <header>
       <div>
         <h1>Driver Drowsiness Detection System</h1>
-        <div class="subtitle">Real-time PyTorch / ONNX CNN + MediaPipe Eye Aspect Ratio</div>
+        <div class="subtitle">Real-time PyTorch CNN + MediaPipe Eye Aspect Ratio</div>
       </div>
       <div id="statusBadge" class="badge">CAMERA STOPPED</div>
     </header>
@@ -290,7 +290,7 @@
         alarmEl.textContent = d.running ? (d.alarm_active ? "ACTIVE" : "OFF") : "--";
         alarmEl.style.color = d.alarm_active ? "var(--red)" : (d.running ? "var(--green)" : "var(--text)");
         document.getElementById("mFps").textContent = d.running ? d.fps.toFixed(1) : "--";
-        document.getElementById("mReason").textContent = d.running ? (d.reason || (d.state === "Alert" ? "Eyes Open & Attentive" : d.state)) : "Camera stopped";
+        document.getElementById("mReason").textContent = d.running ? (d.reason || d.state) : "Camera stopped";
 
         document.getElementById("mCounter").textContent = `${d.drowsy_counter} / ${d.alarm_threshold}`;
         const pct = Math.min(100, (d.drowsy_counter / Math.max(d.alarm_threshold, 1)) * 100);

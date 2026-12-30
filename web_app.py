@@ -1,14 +1,16 @@
 """
-web_app.py - Lightweight FastAPI Web Frontend for Driver Drowsiness Detection.
+web_app.py - Optional FastAPI Web Dashboard for Driver Drowsiness Detection.
 
-Provides a clean browser-based dashboard (`http://127.0.0.1:8000`) with:
-- Live MJPEG webcam video stream with landmarks, HUD, and bounding boxes (`/video_feed`)
-- Real-time JSON telemetry (`/status`)
-- Start / Stop / Threshold controls (`/start`, `/stop`, `/config`)
-
-Author: Driver Drowsiness Detection System
+Provides a lightweight browser dashboard (`http://127.0.0.1:8000`) with:
+  - GET  /           -> HTML dashboard page
+  - GET  /video_feed -> Live MJPEG webcam stream with HUD overlays
+  - GET  /status     -> Live JSON telemetry
+  - POST /start      -> Start webcam detection
+  - POST /stop       -> Stop webcam detection and release camera/audio resources
+  - POST /config     -> Update alarm threshold (consecutive drowsy frames)
 """
 
+from contextlib import asynccontextmanager
 import os
 import sys
 import threading
@@ -26,11 +28,8 @@ from src.inference import DrowsinessDetector
 from src.utils import draw_detection_hud
 
 
-app = FastAPI(title="Driver Drowsiness Detection Dashboard")
-
-
 class CameraSessionManager:
-    """Thread-safe webcam & detector loop powering the FastAPI web frontend."""
+    """Thread-safe webcam and PyTorch detector manager for the FastAPI dashboard."""
 
     def __init__(self, video_source: int = 0, alarm_threshold: int = 15):
         self.video_source = video_source
@@ -61,6 +60,18 @@ class CameraSessionManager:
         if self.detector is None:
             self.detector = DrowsinessDetector(alarm_threshold=self.alarm_threshold)
 
+    def _reset_telemetry_stopped(self):
+        self.latest_jpeg = None
+        self.telemetry["running"] = False
+        self.telemetry["alarm_active"] = False
+        self.telemetry["drowsy_counter"] = 0
+        self.telemetry["state"] = "Stopped"
+        self.telemetry["reason"] = ""
+        self.telemetry["confidence"] = 0.0
+        self.telemetry["ear"] = None
+        self.telemetry["cnn_prob"] = None
+        self.telemetry["fps"] = 0.0
+
     def start(self):
         with self._lock:
             if self.running:
@@ -74,7 +85,7 @@ class CameraSessionManager:
             if not self.cap.isOpened():
                 self.cap.release()
                 self.cap = None
-                raise RuntimeError(f"Could not open camera index {self.video_source}.")
+                raise RuntimeError(f"Could not open video source {self.video_source}.")
 
             self.running = True
             self.latest_jpeg = None
@@ -92,18 +103,6 @@ class CameraSessionManager:
             self.telemetry["alarm_triggers"] = 0
             self._thread = threading.Thread(target=self._capture_loop, daemon=True)
             self._thread.start()
-
-    def _reset_telemetry_stopped(self):
-        self.latest_jpeg = None
-        self.telemetry["running"] = False
-        self.telemetry["alarm_active"] = False
-        self.telemetry["drowsy_counter"] = 0
-        self.telemetry["state"] = "Stopped"
-        self.telemetry["reason"] = ""
-        self.telemetry["confidence"] = 0.0
-        self.telemetry["ear"] = None
-        self.telemetry["cnn_prob"] = None
-        self.telemetry["fps"] = 0.0
 
     def stop(self):
         with self._lock:
@@ -171,7 +170,6 @@ class CameraSessionManager:
                     ear=ear,
                     cnn_drowsy_prob=cnn_prob,
                     eye_contours=eye_contours,
-                    backend_name=self.detector.backend_name,
                 )
 
                 ok, encoded = cv2.imencode(".jpg", annotated, [cv2.IMWRITE_JPEG_QUALITY, 80])
@@ -204,6 +202,15 @@ class CameraSessionManager:
 
 
 session = CameraSessionManager()
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    yield
+    session.close()
+
+
+app = FastAPI(title="Driver Drowsiness Detection Dashboard", lifespan=lifespan)
 
 
 @app.get("/", response_class=HTMLResponse)
@@ -252,11 +259,6 @@ def video_feed():
             time.sleep(0.03)
 
     return StreamingResponse(frame_generator(), media_type="multipart/x-mixed-replace; boundary=frame")
-
-
-@app.on_event("shutdown")
-def on_shutdown():
-    session.close()
 
 
 def run_web_server(host: str = "127.0.0.1", port: int = 8000, video_source: int = 0, alarm_threshold: int = 15):

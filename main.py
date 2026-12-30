@@ -1,35 +1,30 @@
 """
-main.py - Main Entry Point for Driver Drowsiness Detection System.
+main.py - Main CLI Entry Point for the Driver Drowsiness Detection System.
 
 Usage Examples:
-  # 1. Download Driver Drowsiness Dataset (DDD - 41,793 real face images):
+  # 1. Download Driver Drowsiness Dataset (DDD):
   python main.py --mode download-data
 
-  # 2. Preprocess & split dataset into train/val/test (80x80 grayscale):
+  # 2. Preprocess & split dataset by clip group into train/val/test (80x80 grayscale):
   python main.py --mode prep-data
 
-  # 3. Train CNN model:
-  python main.py --mode train --epochs 12 --batch-size 64
+  # 3. Train PyTorch CNN model:
+  python main.py --mode train --epochs 12 --batch-size 64 --lr 0.001
 
-  # 4. Evaluate trained model on unseen test set:
+  # 4. Evaluate trained PyTorch model on held-out test set:
   python main.py --mode evaluate
 
-  # 5. Export ONNX & run speed benchmarks:
-  python main.py --mode advanced
-
-  # 6. Real-time webcam detection (uses ONNX + OpenCV DNN):
+  # 5. Real-time webcam detection (OpenCV + MediaPipe + PyTorch):
   python main.py --mode webcam --alarm-threshold 15
 
-  # 7. Record demo video:
+  # 6. Record annotated demo video:
   python main.py --mode webcam --save-video outputs/demo.avi
 
-  # 8. Launch browser web dashboard frontend:
+  # 7. Launch optional FastAPI web dashboard:
   python main.py --mode web
 
-  # 9. Headless simulation verification (no camera required):
+  # 8. Run headless verification simulation (no camera required):
   python main.py --mode simulation
-
-Author: Driver Drowsiness Detection System
 """
 
 import argparse
@@ -43,20 +38,19 @@ from src.dataset import process_and_split_dataset
 from src.train import run_training
 from src.evaluate import evaluate_model
 from src.inference import DrowsinessDetector
-from src.advanced import export_to_onnx, benchmark_inference
 from web_app import run_web_server
 
 
 def parse_arguments():
     parser = argparse.ArgumentParser(
-        description="Driver Drowsiness Detection System (PyTorch + ONNX + OpenCV)",
+        description="Driver Drowsiness Detection System (PyTorch + OpenCV + MediaPipe)",
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     parser.add_argument(
         "--mode",
         type=str,
         default="webcam",
-        choices=["download-data", "prep-data", "train", "evaluate", "webcam", "web", "simulation", "advanced", "all"],
+        choices=["download-data", "prep-data", "train", "evaluate", "webcam", "web", "simulation", "all"],
         help="Pipeline phase to execute (default: webcam)",
     )
     parser.add_argument(
@@ -69,7 +63,7 @@ def parse_arguments():
         "--max-per-class",
         type=int,
         default=None,
-        help="Optional cap on images per class during prep-data for faster CPU training",
+        help="Optional cap on images per class during prep-data for faster CPU experimentation",
     )
     parser.add_argument("--epochs", type=int, default=12, help="Training epochs (default: 12)")
     parser.add_argument("--batch-size", type=int, default=64, help="Mini-batch size (default: 64)")
@@ -79,6 +73,18 @@ def parse_arguments():
         type=int,
         default=15,
         help="Consecutive drowsy frames before triggering alarm (default: 15)",
+    )
+    parser.add_argument(
+        "--ear-threshold",
+        type=float,
+        default=0.21,
+        help="Eye Aspect Ratio threshold below which eyes count as closed (default: 0.21)",
+    )
+    parser.add_argument(
+        "--cnn-threshold",
+        type=float,
+        default=0.85,
+        help="CNN drowsy probability threshold for drowsiness cue (default: 0.85)",
     )
     parser.add_argument(
         "--video-source",
@@ -126,24 +132,37 @@ def main():
         print("\n>>> Phase 3: Evaluating Trained Model on Test Set...")
         evaluate_model()
 
-    if args.mode in ["advanced", "all"]:
-        print("\n>>> Phase 4: Exporting ONNX & Benchmarking...")
-        export_to_onnx()
-        benchmark_inference()
-
     if args.mode == "webcam":
-        print("\n>>> Phase 5: Launching Real-Time Webcam Detection...")
-        detector = DrowsinessDetector(alarm_threshold=args.alarm_threshold)
-        detector.run_webcam(video_source=args.video_source, save_video=args.save_video)
+        print("\n>>> Phase 4: Launching Real-Time Webcam Detection (PyTorch)...")
+        detector = DrowsinessDetector(
+            alarm_threshold=args.alarm_threshold,
+            ear_threshold=args.ear_threshold,
+            cnn_threshold=args.cnn_threshold,
+        )
+        try:
+            detector.run_webcam(video_source=args.video_source, save_video=args.save_video)
+        finally:
+            detector.close()
 
     elif args.mode == "web":
-        print("\n>>> Phase 5: Launching FastAPI Web Dashboard...")
-        run_web_server(port=args.port, video_source=args.video_source, alarm_threshold=args.alarm_threshold)
+        print("\n>>> Phase 4: Launching FastAPI Web Dashboard...")
+        run_web_server(
+            port=args.port,
+            video_source=args.video_source,
+            alarm_threshold=args.alarm_threshold,
+        )
 
     elif args.mode in ["simulation", "all"]:
-        print("\n>>> Phase 5: Running Inference Engine Simulation...")
-        detector = DrowsinessDetector(alarm_threshold=args.alarm_threshold)
-        detector._run_simulation()
+        print("\n>>> Phase 4: Running Headless Verification Simulation...")
+        detector = DrowsinessDetector(
+            alarm_threshold=args.alarm_threshold,
+            ear_threshold=args.ear_threshold,
+            cnn_threshold=args.cnn_threshold,
+        )
+        try:
+            detector._run_simulation()
+        finally:
+            detector.close()
 
     print("\n" + "=" * 70)
     print("Execution completed successfully!")

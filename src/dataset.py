@@ -1,16 +1,13 @@
 """
-dataset.py - Real-Face Dataset Preparation, Augmentations, and PyTorch DataLoaders.
+dataset.py - Dataset Preparation, Disjoint Clip-Group Splitting, & DataLoaders.
 
-This module handles:
-1. Loading real driver face images from `dataset/raw/{alert,drowsy}/`.
-2. Converting to 80x80 grayscale and creating disjoint Train (70%), Val (15%), Test (15%) splits.
-3. Training augmentations matching webcam reality:
-   - RandomAffine (rotation, translation, scale) to simulate Haar face-box jitter.
-   - RandomHorizontalFlip and ColorJitter (brightness/contrast) for lighting invariance.
-   - Normalization to [-1.0, 1.0].
-4. Custom PyTorch `Dataset` (`DrowsinessDataset`) and `DataLoader` factory.
-
-Author: Driver Drowsiness Detection System
+Handles:
+1. Loading labeled driver face images from `dataset/raw/{alert,drowsy}/`.
+2. Converting images to 80x80 grayscale and splitting by clip prefix into
+   disjoint Train (~70%), Validation (~15%), and Test (~15%) splits.
+3. Explicitly checking that zero clip groups overlap across splits.
+4. Applying training-only augmentations (flip, affine jitter, brightness/contrast)
+   and normalizing tensors to [-1.0, 1.0].
 """
 
 import glob
@@ -19,7 +16,7 @@ import random
 import re
 import shutil
 from collections import defaultdict
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Optional, Set, Tuple
 
 import cv2
 import numpy as np
@@ -37,9 +34,9 @@ INV_CLASS_MAP = {0: "Alert", 1: "Drowsy"}
 
 class DrowsinessDataset(Dataset):
     """
-    Custom PyTorch Dataset for Driver Face Images (Grayscale 80x80).
-    Caches images in a compact uint8 NumPy array (~220 MB for 35k images)
-    to avoid repeated Windows disk I/O during multi-epoch CPU training.
+    Custom PyTorch Dataset for 80x80 grayscale driver face images.
+    Optionally caches all images in a compact uint8 NumPy array in RAM so
+    CPU training avoids slow repeated file reads across epochs.
     """
 
     def __init__(
@@ -56,8 +53,8 @@ class DrowsinessDataset(Dataset):
 
         if cache_in_memory and len(image_paths) > 0:
             buf = np.empty((len(image_paths), IMAGE_SIZE[1], IMAGE_SIZE[0]), dtype=np.uint8)
-            for i, p in enumerate(image_paths):
-                img = cv2.imread(p, cv2.IMREAD_GRAYSCALE)
+            for i, path in enumerate(image_paths):
+                img = cv2.imread(path, cv2.IMREAD_GRAYSCALE)
                 if img is None:
                     buf[i] = 128
                 elif img.shape != (IMAGE_SIZE[1], IMAGE_SIZE[0]):
@@ -90,11 +87,16 @@ class DrowsinessDataset(Dataset):
 
 def get_transforms(img_size: Tuple[int, int] = IMAGE_SIZE):
     """
-    Returns transforms for Training and Validation/Testing.
+    Returns preprocessing transforms for training vs. validation/testing.
 
-    RandomAffine simulates real-world face bounding box jitter
-    (slight shift, zoom, and head tilt), while ColorJitter improves robustness
-    across bright and dim webcam lighting.
+    Training-only augmentations:
+      - RandomHorizontalFlip : Left-right symmetry of driver face.
+      - RandomAffine         : Small rotation (+/-15 deg), shift (10%), zoom (0.85-1.15)
+                               simulating natural camera framing variation.
+      - ColorJitter          : Brightness/contrast changes simulating cabin lighting.
+
+    Validation and Test images receive only Resize, ToTensor [0, 1], and
+    Normalize(mean=[0.5], std=[0.5]) -> [-1.0, 1.0], matching `preprocess_roi`.
     """
     train_transform = transforms.Compose([
         transforms.Resize(img_size),
@@ -116,56 +118,130 @@ def get_transforms(img_size: Tuple[int, int] = IMAGE_SIZE):
 
 def _extract_group_key(filepath: str) -> str:
     """
-    Extracts subject/clip prefix (e.g. 'A0012.png' -> 'a') so consecutive
-    video frames from the same subject stay in the same split when possible.
+    Extracts normalized clip prefix from DDD filenames (e.g. 'a0002.png' -> 'a',
+    'A0001.png' -> 'a', 'za1054.png' -> 'za'). Lowercasing keeps matching alert
+    and drowsy clips of the same prefix together in a single split.
     """
     stem = os.path.splitext(os.path.basename(filepath))[0]
     match = re.match(r"^([A-Za-z]+)", stem)
-    return match.group(1).lower() if match else stem
+    return match.group(1).lower() if match else stem.lower()
 
 
-def _split_chronological_blocks(
+def _extract_frame_index(filepath: str) -> int:
+    """Extracts numeric frame number for consistent chronological ordering."""
+    stem = os.path.splitext(os.path.basename(filepath))[0]
+    nums = re.findall(r"\d+", stem)
+    return int(nums[-1]) if nums else 0
+
+
+def check_no_group_overlap(split_groups: Dict[str, Set[str]]) -> None:
+    """Raises ValueError if any clip group appears in more than one split."""
+    splits = ["train", "val", "test"]
+    for i in range(len(splits)):
+        for j in range(i + 1, len(splits)):
+            s1, s2 = splits[i], splits[j]
+            overlap = split_groups[s1] & split_groups[s2]
+            if overlap:
+                raise ValueError(f"Group leakage detected between '{s1}' and '{s2}': {sorted(overlap)}")
+
+
+def _split_by_clip_groups(
     alert_files: List[str],
     drowsy_files: List[str],
-    train_ratio: float,
-    val_ratio: float,
-) -> Dict[str, Dict[str, List[str]]]:
+    val_ratio: float = 0.15,
+    test_ratio: float = 0.15,
+    random_seed: int = 42,
+) -> Tuple[Dict[str, Dict[str, List[str]]], Dict[str, List[str]]]:
     """
-    Splits each subject clip chronologically into contiguous blocks:
-      - First 70% of frames -> train
-      - Next  15% of frames -> val
-      - Final 15% of frames -> test
-    Note: This reduces random adjacent-frame leakage across sequential video
-    frames, but because all 28 subject clips appear across train/val/test, it
-    does not provide subject-independent evaluation.
+    Assigns entire clip prefix groups exclusively to `train`, `val`, or `test`.
+
+    Why this matters:
+      Splitting individual video frames across train and test leaks near-duplicate
+      frames of the same clip/subject. Assigning each clip group to exactly one
+      split prevents intra-clip leakage. However, because DDD filenames do not
+      provide verified global subject IDs, clip-independent evaluation is not
+      guaranteed to be strictly subject-independent.
     """
+    grouped: Dict[str, Dict[str, List[str]]] = defaultdict(lambda: {"alert": [], "drowsy": []})
+    for cls_name, files in [("alert", alert_files), ("drowsy", drowsy_files)]:
+        for f in files:
+            grouped[_extract_group_key(f)][cls_name].append(f)
+
+    for k in grouped:
+        grouped[k]["alert"].sort(key=_extract_frame_index)
+        grouped[k]["drowsy"].sort(key=_extract_frame_index)
+
+    all_keys = sorted(grouped.keys())
+    if len(all_keys) < 3:
+        raise ValueError(
+            f"Need at least 3 distinct clip groups for disjoint train/val/test splitting; found {len(all_keys)}."
+        )
+
+    total_images = sum(len(grouped[k]["alert"]) + len(grouped[k]["drowsy"]) for k in all_keys)
+
+    # Prefer groups containing both Alert and Drowsy samples for val & test
+    two_class_keys = [k for k in all_keys if grouped[k]["alert"] and grouped[k]["drowsy"]]
+    candidate_pool = two_class_keys if len(two_class_keys) >= 2 else all_keys
+
+    # Search seeded permutations for val and test subsets matching target ratios and class balance
+    rng = random.Random(random_seed)
+    max_pick = max(1, min(6, len(candidate_pool) // 2))
+    best_choice = None
+
+    for _ in range(5000):
+        shuffled = candidate_pool[:]
+        rng.shuffle(shuffled)
+        for n_val in range(1, max_pick + 1):
+            for n_test in range(1, max_pick + 1):
+                if n_val + n_test >= len(all_keys):
+                    continue
+                if n_val + n_test > len(candidate_pool):
+                    continue
+                v_keys = shuffled[:n_val]
+                t_keys = shuffled[n_val:n_val + n_test]
+
+                va = sum(len(grouped[k]["alert"]) for k in v_keys)
+                vd = sum(len(grouped[k]["drowsy"]) for k in v_keys)
+                ta = sum(len(grouped[k]["alert"]) for k in t_keys)
+                td = sum(len(grouped[k]["drowsy"]) for k in t_keys)
+                vt, tt = va + vd, ta + td
+
+                score = (
+                    abs(vt / total_images - val_ratio)
+                    + abs(tt / total_images - test_ratio)
+                    + 0.5 * abs(va / max(vt, 1) - 0.5)
+                    + 0.5 * abs(ta / max(tt, 1) - 0.5)
+                )
+                if best_choice is None or score < best_choice[0]:
+                    best_choice = (score, sorted(v_keys), sorted(t_keys))
+
+    _, val_keys, test_keys = best_choice
+    assigned = set(val_keys) | set(test_keys)
+    train_keys = [k for k in all_keys if k not in assigned]
+
+    split_keys = {
+        "train": train_keys,
+        "val": val_keys,
+        "test": test_keys,
+    }
+    check_no_group_overlap({s: set(ks) for s, ks in split_keys.items()})
+
     splits: Dict[str, Dict[str, List[str]]] = {
         "train": {"alert": [], "drowsy": []},
         "val": {"alert": [], "drowsy": []},
         "test": {"alert": [], "drowsy": []},
     }
+    for split_name, keys in split_keys.items():
+        for k in keys:
+            splits[split_name]["alert"].extend(grouped[k]["alert"])
+            splits[split_name]["drowsy"].extend(grouped[k]["drowsy"])
 
-    for cls_name, file_list in [("alert", alert_files), ("drowsy", drowsy_files)]:
-        groups = defaultdict(list)
-        for f in file_list:
-            groups[_extract_group_key(f)].append(f)
-
-        for k in sorted(groups.keys()):
-            clip_files = sorted(groups[k])
-            n = len(clip_files)
-            n_train = int(n * train_ratio)
-            n_val = int(n * val_ratio)
-            splits["train"][cls_name].extend(clip_files[:n_train])
-            splits["val"][cls_name].extend(clip_files[n_train:n_train + n_val])
-            splits["test"][cls_name].extend(clip_files[n_train + n_val:])
-
-    return splits
+    return splits, split_keys
 
 
 def process_and_split_dataset(
     raw_dir: str = "dataset/raw",
     processed_dir: str = "dataset/processed",
-    train_ratio: float = 0.70,
     val_ratio: float = 0.15,
     test_ratio: float = 0.15,
     target_size: Tuple[int, int] = IMAGE_SIZE,
@@ -175,9 +251,10 @@ def process_and_split_dataset(
 ) -> Dict[str, Dict[str, int]]:
     """
     Reads real driver face images from `dataset/raw/{alert,drowsy}`,
-    converts to grayscale 80x80 PNGs, and writes disjoint train/val/test splits.
-    `sample_step=2` takes every 2nd frame (~15 FPS instead of 30 FPS) across all
-    subjects, cutting CPU training time in half with minimal loss of diversity.
+    resizes to grayscale 80x80 PNGs, and creates clip-group-disjoint splits.
+
+    `sample_step=2` takes every 2nd frame (~15 FPS instead of 30 FPS) to speed up
+    CPU training without losing clip diversity.
     """
     raw_alert_dir = os.path.join(raw_dir, "alert")
     raw_drowsy_dir = os.path.join(raw_dir, "drowsy")
@@ -203,7 +280,13 @@ def process_and_split_dataset(
         if len(drowsy_files) > max_per_class:
             drowsy_files = rng.sample(drowsy_files, max_per_class)
 
-    splits_map = _split_chronological_blocks(alert_files, drowsy_files, train_ratio, val_ratio)
+    splits_map, split_keys = _split_by_clip_groups(
+        alert_files,
+        drowsy_files,
+        val_ratio=val_ratio,
+        test_ratio=test_ratio,
+        random_seed=random_seed,
+    )
 
     if os.path.exists(processed_dir):
         shutil.rmtree(processed_dir)
@@ -225,9 +308,23 @@ def process_and_split_dataset(
                 saved += 1
             summary[split_name][cls_name] = saved
 
-    print(f"\n[INFO] Dataset preprocessed and split into '{processed_dir}':")
-    for s, counts in summary.items():
-        print(f"  - {s.upper():5s}: {counts['alert']:,} Alert, {counts['drowsy']:,} Drowsy (Total: {counts['alert'] + counts['drowsy']:,})")
+    total_saved = sum(summary[s]["alert"] + summary[s]["drowsy"] for s in summary)
+    print(f"\n[INFO] Dataset preprocessed and split by clip group into '{processed_dir}':")
+    print("  Overlap check: PASSED (0 overlapping clip groups across train, val, and test)")
+    for s in ["train", "val", "test"]:
+        a_cnt = summary[s]["alert"]
+        d_cnt = summary[s]["drowsy"]
+        tot = a_cnt + d_cnt
+        pct = (tot / max(total_saved, 1)) * 100.0
+        print(
+            f"  - {s.upper():5s}: {tot:5,d} images ({pct:4.1f}%) | "
+            f"Alert: {a_cnt:,} | Drowsy: {d_cnt:,} | "
+            f"Groups ({len(split_keys[s])}): {split_keys[s]}"
+        )
+    print(
+        "[NOTE] Clip-prefix splitting prevents the same recording prefix from appearing in multiple splits, "
+        "but because DDD lacks verified global subject IDs, it is not guaranteed subject-independent evaluation."
+    )
     return summary
 
 
